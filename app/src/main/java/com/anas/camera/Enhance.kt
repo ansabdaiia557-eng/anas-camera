@@ -51,8 +51,6 @@ internal object Par {
 
 internal fun cl8(v: Int): Byte = (if (v < 0) 0 else if (v > 255) 255 else v).toByte()
 
-internal fun cl8fs(v: Float): Byte = cl8(v.roundToInt())
-
 /**
  * Chroma is 0..255 and lives in a ShortArray, never a ByteArray.
  *
