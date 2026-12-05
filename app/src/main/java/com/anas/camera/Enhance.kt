@@ -116,7 +116,8 @@ class EnhanceResult(
     val notes: List<String>,
     val ms: Long,
     val rejected: Boolean = false,
-    val unchanged: Boolean = false
+    val unchanged: Boolean = false,
+    val details: List<String> = emptyList()
 )
 
 /**
@@ -140,9 +141,9 @@ object Enhance {
             val notes = ArrayList<String>()
             notes.add("مفيش تحسين واضح في الصورة دي، فالأصل هو اللي هيتحفظ")
             notes.addAll(first.notes)
-            return EnhanceResult(src, notes, first.ms, false, true)
+            return EnhanceResult(src, notes, first.ms, false, true, first.details)
         }
-        if (!first.suspect) return EnhanceResult(first.bmp, first.notes, first.ms, false)
+        if (!first.suspect) return EnhanceResult(first.bmp, first.notes, first.ms, false, false, first.details)
 
         // The result moved far enough from the original that it is not a fix any more.
         // Redo it with the colour path switched off: tone and detail only, hue untouched.
@@ -152,13 +153,13 @@ object Enhance {
             val notes = ArrayList<String>()
             notes.add("النسخة الكاملة بعّدت عن الأصل، فاتعملت نسخة أهدى")
             notes.addAll(safe.notes)
-            return EnhanceResult(safe.bmp, notes, first.ms + safe.ms, false)
+            return EnhanceResult(safe.bmp, notes, first.ms + safe.ms, false, false, safe.details)
         }
 
         // Still wrong: hand the original back rather than write a ruined file.
         val notes = ArrayList<String>()
         notes.add("الصورة دي مش مناسبة للتحسين، الأصل اتحفظ زي ما هو")
-        return EnhanceResult(src, notes, first.ms + safe.ms, true)
+        return EnhanceResult(src, notes, first.ms + safe.ms, true, false, first.details)
     }
 
     private class Pass(
@@ -166,7 +167,8 @@ object Enhance {
         val notes: List<String>,
         val ms: Long,
         val suspect: Boolean,
-        val unchanged: Boolean
+        val unchanged: Boolean,
+        val details: List<String>
     )
 
     private fun pass(
@@ -186,6 +188,7 @@ object Enhance {
         src.getPixels(pix, 0, w, 0, 0, w, h)
         val before = means(pix, w, h)
 
+        val det = ArrayList<String>()
         onStage(8, "تحليل الصورة")
         val y = ShortArray(n)
         val cb = ShortArray(n)
@@ -193,6 +196,17 @@ object Enhance {
         split(pix, y, cb, cr, w, h)
         val m0 = analyze(y, w, h)
         notes.add("إضاءة " + pct(m0.mean) + " · تباين " + pct(m0.sd))
+        det.add(
+            "تحليل: وسيط " + m0.p50 + " · تشويش " + Math.round(m0.noise) +
+                " · بلوكات " + (Math.round(m0.block * 100) / 100.0) + " · حدة " + Math.round(m0.sharp)
+        )
+        val light = when {
+            m0.p50 < 60 -> "ليلية"
+            m0.p50 < 110 -> "داخلية أو إضاءة ضعيفة"
+            m0.p99 > 250 -> "نهار قوي"
+            else -> "نهار عادي"
+        }
+        det.add("تصنيف الإضاءة: " + light + " (من الوسيط، مش من المتوسط)")
         if (m0.dark > 0.02) notes.add("ظلال مقفولة " + Math.round(m0.dark * 100) + "%")
         if (m0.bright > 0.02) notes.add("أضواء محروقة " + Math.round(m0.bright * 100) + "%")
 
@@ -203,10 +217,19 @@ object Enhance {
         // the tone curve is known before the denoise runs, so the denoise can work at the
         // size the noise will have after the lift instead of before it
         val lut = toneCurve(m0, conservative)
+        val midGain = if (m0.p50 > 1) lut[m0.p50].toFloat() / m0.p50 else 1f
+        det.add(
+            "تفتيح الظلال: الوسيط " + m0.p50 + " ← " + lut[m0.p50] +
+                " (×" + (Math.round(midGain * 100) / 100.0) + ")"
+        )
         val gain = if (m0.p50 > 1) lut[m0.p50].toFloat() / m0.p50 else 1f
         denoiseChroma(cb, cr, w, h)
         denoiseLuma(y, w, h, m0.noise, prot, cb, cr, gain, m0.sd)
         deblock(y, w, h)
+        det.add("تشويش: نزل بالعتبة " + Math.round(max(6.0, m0.noise * gain * 2.6)) + " مع مراعاة التفتيح")
+        if (m0.block > 1.15) {
+            det.add("بلوكات JPEG: " + (Math.round(m0.block * 100) / 100.0) + " فاتخففت")
+        }
 
         onStage(40, "تصحيح الإضاءة")
         applyLut(y, w, h, lut)
@@ -266,7 +289,9 @@ object Enhance {
             }
         }
 
-        notes.add(classify(y, cb, cr, w, h, prot))
+        val classes = classify(y, cb, cr, w, h, prot)
+        notes.add(classes)
+        det.add(classes)
 
         onStage(94, "المراجعة الأخيرة")
         finalCheck(outPix, outW, outH)
@@ -282,6 +307,8 @@ object Enhance {
             notes.add("التشويش " + Math.round(m0.noise) + " ← " + Math.round(m1.noise) +
                 " · الحدة " + Math.round(m0.sharp) + " ← " + Math.round(m1.sharp))
         }
+        if (conservative) det.add("النسخة الكاملة اترفضت، دي نسخة أهدى")
+        if (better) det.add("النتيجة أحسن: التشويش أو البلوكات أو الحدة اتحسنوا") else det.add("مفيش تحسن واضح")
 
         // The guard: a photo that comes back a different colour is a bug, not an edit.
         // A dark frame is judged differently from a bright one: opening a night shot moves
@@ -292,7 +319,7 @@ object Enhance {
         onStage(97, "حفظ النسخة")
         val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
         out.setPixels(outPix, 0, outW, 0, 0, outW, outH)
-        return Pass(out, notes, System.currentTimeMillis() - t0, suspect, !better)
+        return Pass(out, notes, System.currentTimeMillis() - t0, suspect, !better, det)
     }
 
     /**

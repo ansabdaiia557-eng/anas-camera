@@ -68,6 +68,7 @@ class MainActivity : ComponentActivity() {
     private var lastBefore: Bitmap? = null
     private var lastAfter: Bitmap? = null
     private var lastNotes: List<String> = emptyList()
+    private var lastDetails: List<String> = emptyList()
     private var lastUri: Uri? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -467,6 +468,7 @@ class MainActivity : ComponentActivity() {
             lastAfter = after
             val secs = Math.round(enhanced.ms / 100.0) / 10.0
             lastNotes = enhanced.notes + ("الوقت " + secs + " ث")
+            lastDetails = enhanced.details
             lastUri = uri
             thumb.setImageBitmap(after)
             openLast()
@@ -533,6 +535,9 @@ class MainActivity : ComponentActivity() {
         layer.addView(cmp, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         cmp.set(before, after)
 
+        val header = LinearLayout(this)
+        header.orientation = LinearLayout.VERTICAL
+
         val info = TextView(this)
         val notes = ArrayList<String>()
         notes.add(if (lastUri != null) "اتحفظت في الاستوديو" else "الحفظ فشل")
@@ -540,9 +545,23 @@ class MainActivity : ComponentActivity() {
         info.text = notes.joinToString(" · ")
         info.setTextColor(0xFFB9C0CC.toInt())
         info.textSize = 12.5f
-        info.setPadding(dp(20), dp(40), dp(20), 0)
+        info.setPadding(dp(20), dp(30), dp(20), 0)
+        header.addView(info)
+
+        // what the pipeline actually did, stage by stage: the analysis it measured, the
+        // lighting it decided on, what it changed, and what it refused
+        if (lastDetails.isNotEmpty()) {
+            val more = TextView(this)
+            more.text = lastDetails.joinToString("\n")
+            more.setTextColor(0xFF8A93A3.toInt())
+            more.textSize = 11f
+            more.setLineSpacing(dp(2).toFloat(), 1f)
+            more.setPadding(dp(20), dp(6), dp(20), 0)
+            header.addView(more)
+        }
+
         layer.addView(
-            info,
+            header,
             FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { gravity = Gravity.TOP }
         )
 
