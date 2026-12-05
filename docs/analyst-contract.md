@@ -140,3 +140,24 @@ Mean R, G, B and mean colour spread, output against input. Any channel mean movi
 than 24 levels, or spread growing 1.8x, rejects the pass and reruns the conservative path;
 a conservative pass that still deviates returns the untouched original. This is the layer
 that would have caught the green frame.
+
+## Provider notes for layer 1 (verified against live docs, Dec 6 2026)
+
+Checked, not assumed - model names go stale fast:
+
+- **Gemini (Google AI Studio key).** Model IDs currently listed on the live models page
+  include `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-3.8-flash`,
+  `gemini-3.5-flash-lite`, `gemini-3.1-pro-preview`. `gemini-2.0-flash` is shut down
+  (June 1, 2026) and `gemini-4-argon` retires Dec 15, 2026 - do not hard-code anything
+  from an older tutorial. Rate limits are per project, not per key, and are measured in
+  RPM, TPM and RPD; RPD resets at midnight Pacific. A free tier exists for a limited set
+  of models.
+- **Groq.** Has a free tier and hosts Llama vision models; its own rate-limit page governs
+  RPM/RPD per model.
+
+Still unverified and must be checked before the settings screen ships a default: the exact
+free-tier RPM/RPD numbers per model, which of these models accept an image and honour a
+strict JSON response format, and whether the free tier is offered in Egypt without a
+billing account. Until those three are confirmed, the settings screen ships with an empty
+default and an OpenAI-compatible base URL + model field he fills himself, so no assumption
+of ours can break his setup.
