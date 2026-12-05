@@ -13,6 +13,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -23,6 +25,7 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
@@ -55,6 +58,8 @@ class MainActivity : ComponentActivity() {
 
     private var provider: ProcessCameraProvider? = null
     private var capture: ImageCapture? = null
+    private var camera: Camera? = null
+    private var zoom = 1f
     private var lens = CameraSelector.LENS_FACING_BACK
     private var flash = false
     private var upscale = false
@@ -107,6 +112,28 @@ class MainActivity : ComponentActivity() {
         previewView = PreviewView(this)
         previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
         root.addView(previewView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        // pinch to zoom the viewfinder: a camera that cannot get closer is useless on a
+        // shop shelf or a sign, and digital zoom on a photo you already took is worse
+        val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                val cam = camera ?: return false
+                val maxZoom = cam.cameraInfo.zoomState.value?.maxZoomRatio ?: 1f
+                zoom = (zoom * detector.scaleFactor).coerceIn(1f, maxZoom)
+                try {
+                    cam.cameraControl.setZoomRatio(zoom)
+                } catch (e: Throwable) {
+                }
+                return true
+            }
+        })
+        previewView.setOnTouchListener { v, e ->
+            pinch.onTouchEvent(e)
+            if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) {
+                v.performClick()
+            }
+            true
+        }
 
         val top = LinearLayout(this)
         top.orientation = LinearLayout.HORIZONTAL
@@ -304,7 +331,9 @@ class MainActivity : ComponentActivity() {
 
         try {
             p.unbindAll()
-            p.bindToLifecycle(this, selector, preview, ic)
+            camera = p.bindToLifecycle(this, selector, preview, ic)
+            zoom = 1f
+            camera?.cameraControl?.setZoomRatio(1f)
         } catch (e: Throwable) {
             toast("الكاميرا مش متاحة")
         }
@@ -390,14 +419,27 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        if (enhanced.rejected) {
-            // the pipeline refused its own result: the original is already saved, so there
-            // is nothing else to write and nothing ruined to hand him
+        if (enhanced.rejected || enhanced.unchanged) {
+            // either the pipeline refused its own result or it had nothing to add. Either
+            // way his photo is kept as it came out of the camera, and he is told which one
+            // happened instead of getting a near-identical second file.
+            var kept: Uri? = null
+            try {
+                kept = Store.saveEnhanced(this, src, stamp, jpeg).uri
+            } catch (e: Throwable) {
+                kept = null
+            }
+            val line = if (enhanced.unchanged) {
+                "مفيش تحسين واضح في الصورة دي، الأصل اتحفظ زي ما هو"
+            } else {
+                "الصورة دي مش مناسبة للتحسين، الأصل اتحفظ زي ما هو"
+            }
             ui.post {
                 busy = false
                 shutter.alpha = 1f
                 hideProgress()
-                toast("الصورة دي مش مناسبة للتحسين، الأصل اتحفظ زي ما هو")
+                thumb.setImageBitmap(src)
+                toast(line)
             }
             if (src !== enhanced.bmp) try { src.recycle() } catch (e: Throwable) {}
             return
@@ -423,7 +465,8 @@ class MainActivity : ComponentActivity() {
             hideProgress()
             lastBefore = before
             lastAfter = after
-            lastNotes = enhanced.notes
+            val secs = Math.round(enhanced.ms / 100.0) / 10.0
+            lastNotes = enhanced.notes + ("الوقت " + secs + " ث")
             lastUri = uri
             thumb.setImageBitmap(after)
             openLast()

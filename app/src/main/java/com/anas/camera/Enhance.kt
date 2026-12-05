@@ -75,7 +75,8 @@ class Measure(
     var noise: Double = 0.0,
     var sharp: Double = 0.0,
     var dark: Double = 0.0,
-    var bright: Double = 0.0
+    var bright: Double = 0.0,
+    var block: Double = 1.0
 )
 
 /**
@@ -114,7 +115,8 @@ class EnhanceResult(
     val bmp: Bitmap,
     val notes: List<String>,
     val ms: Long,
-    val rejected: Boolean = false
+    val rejected: Boolean = false,
+    val unchanged: Boolean = false
 )
 
 /**
@@ -132,6 +134,14 @@ object Enhance {
 
     fun run(src: Bitmap, allowUpscale: Boolean, onStage: (Int, String) -> Unit): EnhanceResult {
         val first = pass(src, allowUpscale, onStage, false)
+        if (first.unchanged) {
+            // nothing worth writing: hand the original back and say so rather than save a
+            // second file that looks the same
+            val notes = ArrayList<String>()
+            notes.add("مفيش تحسين واضح في الصورة دي، فالأصل هو اللي هيتحفظ")
+            notes.addAll(first.notes)
+            return EnhanceResult(src, notes, first.ms, false, true)
+        }
         if (!first.suspect) return EnhanceResult(first.bmp, first.notes, first.ms, false)
 
         // The result moved far enough from the original that it is not a fix any more.
@@ -151,7 +161,13 @@ object Enhance {
         return EnhanceResult(src, notes, first.ms + safe.ms, true)
     }
 
-    private class Pass(val bmp: Bitmap, val notes: List<String>, val ms: Long, val suspect: Boolean)
+    private class Pass(
+        val bmp: Bitmap,
+        val notes: List<String>,
+        val ms: Long,
+        val suspect: Boolean,
+        val unchanged: Boolean
+    )
 
     private fun pass(
         src: Bitmap,
@@ -184,20 +200,26 @@ object Enhance {
         val prot = findFaces(pix, w, h)
 
         onStage(20, "إزالة التشويش")
+        // the tone curve is known before the denoise runs, so the denoise can work at the
+        // size the noise will have after the lift instead of before it
+        val lut = toneCurve(m0, conservative)
+        val gain = if (m0.p50 > 1) lut[m0.p50].toFloat() / m0.p50 else 1f
         denoiseChroma(cb, cr, w, h)
-        denoiseLuma(y, w, h, m0.noise, prot, cb, cr)
+        denoiseLuma(y, w, h, m0.noise, prot, cb, cr, gain, m0.sd)
         deblock(y, w, h)
 
         onStage(40, "تصحيح الإضاءة")
-        applyLut(y, w, h, toneCurve(m0, conservative))
+        applyLut(y, w, h, lut)
+
+        // a fallback still has to look like a photograph, so it keeps the two colour steps
+        // that only remove a cast and skips the one that adds saturation
+        skyRolloff(y, cb, cr, w, h)
+
+        onStage(50, "توازن الأبيض")
+        whiteBalance(cb, cr, y, w, h)
+        shadowNeutral(cb, cr, y, w, h)
 
         if (!conservative) {
-            skyRolloff(y, cb, cr, w, h)
-
-            onStage(50, "توازن الأبيض")
-            whiteBalance(cb, cr, y, w, h)
-            shadowNeutral(cb, cr, y, w, h)
-
             onStage(58, "ضبط الألوان")
             colorGrade(cb, cr, y, w, h, prot)
         }
@@ -205,14 +227,19 @@ object Enhance {
         onStage(68, "التفاصيل")
         // a soft or motion-blurred frame has no fine detail to find, and cranking the
         // sharpener on it only invents halos
-        val amount = if (conservative) {
-            0.70f
+        var amount = if (conservative) {
+            0.62f
         } else when {
             m0.sharp < 5.0 -> 0.90f
             m0.sharp < 9.0 -> 1.15f
             else -> 0.85f
         }
-        sharpen(y, w, h, prot, cb, cr, amount)
+        // a heavily compressed frame has its edges on an 8-pixel grid; sharpening those
+        // makes the blocks louder instead of the picture clearer
+        if (!conservative && m0.sd < 45.0) amount += 0.25f
+        val blocky = ((m0.block - 1.10) / 0.60).coerceIn(0.0, 1.0)
+        amount *= (1.0 - 0.35 * blocky).toFloat()
+        sharpen(y, w, h, prot, cb, cr, amount, m0.noise)
 
         onStage(80, "دمج الصورة")
         merge(pix, y, cb, cr, w, h)
@@ -239,22 +266,67 @@ object Enhance {
             }
         }
 
+        notes.add(classify(y, cb, cr, w, h, prot))
+
         onStage(94, "المراجعة الأخيرة")
         finalCheck(outPix, outW, outH)
 
+        // Did this actually do anything? Noise down, compression seams down, or structure
+        // clearer. If none of that moved, the honest answer is that the photo is as good
+        // as this build can make it, not a second copy that looks the same.
+        val m1 = analyze(y, w, h)
+        val better = m1.noise < m0.noise * 0.85 ||
+            m1.block < m0.block * 0.92 ||
+            m1.sharp > m0.sharp * 1.15
+        if (!better && !conservative) {
+            notes.add("التشويش " + Math.round(m0.noise) + " ← " + Math.round(m1.noise) +
+                " · الحدة " + Math.round(m0.sharp) + " ← " + Math.round(m1.sharp))
+        }
+
         // The guard: a photo that comes back a different colour is a bug, not an edit.
-        val after = means(pix, w, h)
-        val delta = max(
-            max(abs(after[0] - before[0]), abs(after[1] - before[1])),
-            abs(after[2] - before[2])
-        )
-        val colourRan = after[3] > before[3] * 1.8f && before[3] > 2f
-        val suspect = delta > 24f || colourRan
+        // A dark frame is judged differently from a bright one: opening a night shot moves
+        // the average by more than any fixed number, and holding dark frames to a bright
+        // frame's limit was what pushed every night photo onto the flat fallback path.
+        val suspect = suspect(before, means(pix, w, h))
 
         onStage(97, "حفظ النسخة")
         val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
         out.setPixels(outPix, 0, outW, 0, 0, outW, outH)
-        return Pass(out, notes, System.currentTimeMillis() - t0, suspect)
+        return Pass(out, notes, System.currentTimeMillis() - t0, suspect, !better)
+    }
+
+    /**
+     * Is this result a different photograph, or the same one improved?
+     *
+     * The failure worth catching is a frame that came back one saturated hue, and that
+     * shows up in chromaticity, not in brightness. So: a big hue move fails, a saturation
+     * explosion fails, and brightness only fails when it leaves a wide range for the
+     * lighting class the frame is in.
+     */
+    private fun suspect(before: FloatArray, after: FloatArray): Boolean {
+        val bl = before[0] * 0.299f + before[1] * 0.587f + before[2] * 0.114f
+        val al = after[0] * 0.299f + after[1] * 0.587f + after[2] * 0.114f
+        val delta = max(
+            max(abs(after[0] - before[0]), abs(after[1] - before[1])),
+            abs(after[2] - before[2])
+        )
+        val sb = before[0] + before[1] + before[2]
+        val sa = after[0] + after[1] + after[2]
+        var hue = 0f
+        if (sb > 1f && sa > 1f) {
+            hue = max(
+                max(abs(after[0] / sa - before[0] / sb), abs(after[1] / sa - before[1] / sb)),
+                abs(after[2] / sa - before[2] / sb)
+            )
+        }
+        val satRan = after[3] > before[3] * 1.5f && before[3] > 2f
+        val hueBroken = hue > 0.12f || (hue > 0.03f && satRan)
+        val rel = if (bl > 1f) al / bl else 1f
+        return if (bl < 90f) {
+            hueBroken || rel < 0.60f || rel > 2.10f
+        } else {
+            hueBroken || delta > 24f || rel > 1.45f
+        }
     }
 
     /** Mean red, green, blue and mean colour spread, for the guard. */
@@ -379,6 +451,34 @@ object Enhance {
         }
         m.noise = if (ncnt > 50) nsum / ncnt * 1.4 else 0.0
         m.sharp = if (gcnt > 0) gsum / gcnt else 0.0
+
+        // JPEG leaves its seams on an 8-pixel grid. If those seams carry more edge energy
+        // than the pixels beside them, the file has been through heavy compression and the
+        // sharpener has to back off or it sharpens the blocks themselves.
+        var onGrid = 0.0
+        var onCnt = 0L
+        var offGrid = 0.0
+        var offCnt = 0L
+        var r2 = 1
+        while (r2 < h) {
+            val base2 = r2 * w
+            var x2 = 8
+            while (x2 < w) {
+                val d = abs(y[base2 + x2].toInt() - y[base2 + x2 - 1].toInt()).toDouble()
+                if (x2 % 8 == 0) {
+                    onGrid += d
+                    onCnt++
+                } else {
+                    offGrid += d
+                    offCnt++
+                }
+                x2 += 2
+            }
+            r2 += 2
+        }
+        m.block = if (onCnt > 32 && offCnt > 32 && offGrid > 0.0) {
+            (onGrid / onCnt) / (offGrid / offCnt)
+        } else 1.0
         return m
     }
 
@@ -519,12 +619,23 @@ object Enhance {
         noise: Double,
         prot: Protect,
         cb: ShortArray,
-        cr: ShortArray
+        cr: ShortArray,
+        gain: Float,
+        sd: Double
     ) {
-        val sig = max(5f, (noise * 2.0).toFloat())
-        val lut = FloatArray(256) { exp(-it / sig).toFloat() }
-        val thr = max(6.0, noise * 2.6)
-        val thr2 = thr * thr
+        // Whatever survives this pass gets multiplied by the tone curve, so the noise
+        // floor is measured at the size it will have afterwards. Shadows carry the worst
+        // signal-to-noise and the biggest lift, so they get their own, stronger pair.
+        val g = max(1f, gain).toDouble()
+        val sigM = max(5f, (noise * g * 2.0).toFloat())
+        val sigS = max(5f, (noise * g * 2.0 * 1.35).toFloat())
+        val lutM = FloatArray(256) { exp(-it / sigM).toFloat() }
+        val lutS = FloatArray(256) { exp(-it / sigS).toFloat() }
+        // a flat, low-contrast frame is not all noise: scale the threshold by how much
+        // texture the picture actually has, or the fog comes back as a smudge
+        val scale = (0.55 + 1.6 * noise / max(1.0, sd)).coerceIn(0.55, 1.0)
+        val thrM = max(6.0, noise * g * 2.6 * scale)
+        val thrS = max(6.0, noise * g * 2.6 * scale * 1.35)
         val out = ShortArray(w * h)
 
         Par.rows(h) { row ->
@@ -553,10 +664,12 @@ object Enhance {
                 val mean = s / 9.0
                 val varr = s2 / 9.0 - mean * mean
                 val p = prot.at(x, row, cb[i].toInt(), cr[i].toInt(), c)
-                if (varr >= thr2 * (1.0 + 3.0 * p)) {
+                val thr = if (c < 90) thrS else thrM
+                if (varr >= thr * thr * (1.0 + 3.0 * p)) {
                     out[i] = c.toShort()
                     continue
                 }
+                val lut = if (c < 90) lutS else lutM
                 var wsum = 0f
                 var acc = 0f
                 dy = -1
@@ -601,24 +714,23 @@ object Enhance {
     // ------------------------------------------------------------ 4. exposure, tone
 
     private fun toneCurve(m: Measure, conservative: Boolean): IntArray {
-        // never darken a photo that is already exposed: the gain only ever lifts, and a
-        // photo sitting at a good mid-grey comes back within a couple of points of where
-        // it started. What it does fix is a blown sky and a dead shadow.
+        // A dark frame needs its shadows opened, and the way that was done before was a
+        // constant added near black - which is a grey veil over the whole picture and a
+        // straight multiply of every bit of grain in it. This lifts with a gamma that
+        // keeps 0 at 0: the toe is taken off first, then everything above it comes up.
+        // A photo that is already exposed has dark = 0, so its curve is the identity.
         val bp = min(m.p1, 8)
         val wp = max(m.p99, 240)
         val span = max(1, wp - bp).toDouble()
-        val raw = 0.50 / max(0.12, m.mean / 255.0)
-        val top = if (conservative) 1.18 else 1.35
-        val gain = 1.0 + (raw.coerceIn(1.0, top) - 1.0) * 0.9
-        val liftTop = if (conservative) 0.04 else 0.07
-        val lift = (0.46 - m.mean / 255.0).coerceIn(0.0, liftTop)
+        val dark = ((110.0 - m.mean) / 110.0).coerceIn(0.0, 1.0)
+        val gam = 1.0 + (if (conservative) 0.40 else 0.62) * dark
+        val toe = min(0.030, max(0.0, bp / 255.0 + 0.008))
         val s = (0.10 + max(0.0, 40.0 - m.sd) / 260.0).coerceIn(0.08, 0.20)
         val lut = IntArray(256)
         for (v in 0..255) {
             var t = ((v - bp) / span).coerceIn(0.0, 1.0)
-            t *= gain
-            val sh = max(0.0, 1.0 - t)
-            t += lift * sh * sh * sh
+            t = ((t - toe) / (1.0 - toe)).coerceIn(0.0, 1.0)
+            t = Math.pow(t, 1.0 / gam)
             if (t > 0.86) t = 0.86 + (t - 0.86) / (1.0 + (t - 0.86) * 2.5)
             t += s * (t - 0.5) * (1.0 - abs(2.0 * t - 1.0))
             lut[v] = (t * 255.0).roundToInt().coerceIn(0, 255)
@@ -648,9 +760,15 @@ object Enhance {
         var i = 0
         while (i < n) {
             val v = y[i].toInt()
-            if (v in 40..225) {
-                sb += cb[i].toInt()
-                sr += cr[i].toInt()
+            val cbv = cb[i].toInt()
+            val crv = cr[i].toInt()
+            // a blue sky and green leaves are the subject, not a cast: leaving them out of
+            // the average is what stops the sky being neutralised into grey
+            val isSky = v > 138 && cbv > 124 && crv < 134
+            val isVeg = cbv < 126 && crv < 124 && v > 25 && v < 205
+            if (v in 40..225 && !isSky && !isVeg) {
+                sb += cbv
+                sr += crv
                 cnt++
             }
             i++
@@ -703,8 +821,8 @@ object Enhance {
         var i = 0
         while (i < n) {
             val v = y[i].toInt()
-            if (v < 150) {
-                val wgt = (150 - v) / 150.0
+            if (v < 110) {
+                val wgt = (110 - v) / 110.0
                 wsum += wgt
                 sb += cb[i].toInt() * wgt
                 sr += cr[i].toInt() * wgt
@@ -722,8 +840,8 @@ object Enhance {
             for (x in 0 until w) {
                 val i2 = base + x
                 val v = y[i2].toInt()
-                if (v < 150) {
-                    val wgt = ((150 - v) / 80f).coerceAtMost(1f)
+                if (v < 110) {
+                    val wgt = ((110 - v) / 60f).coerceAtMost(1f)
                     cb[i2] = cl8fs((cb[i2].toInt() - 128) * (1f + (gb - 1f) * wgt) + 128)
                     cr[i2] = cl8fs((cr[i2].toInt() - 128) * (1f + (gr - 1f) * wgt) + 128)
                 }
@@ -750,14 +868,16 @@ object Enhance {
                 val veg = vegWeight(yv, cbv, crv)
                 var boost = 1f + 0.15f * (1f - min(1f, sat / 60f))
                 boost *= 1f - 0.35f * p
-                // a sky pushed as hard as grass goes electric, and grass pushed as hard as
-                // a wall goes neon: each region gets its own ceiling
-                boost *= 1f - 0.45f * sky
-                boost *= 1f - 0.25f * water
-                boost *= 1f - 0.30f * veg
-                // shade goes blue-cyan on a phone; lifting it without pulling the colour
-                // back to neutral is what makes a fixed shadow look like a filter
-                val keep = 0.35f + 0.65f * min(1f, yv / 140f)
+                // a sky pushed as hard as grass goes electric, but pulling every sky back
+                // is just a global desaturation: only a sky that is already strong is held
+                // a region is only held back once its colour is already strong: pulling
+                // every sky, lake and hedge back is a global desaturation in three hats
+                val strong = ((sat - 35f) / 40f).coerceIn(0f, 1f)
+                boost *= 1f - 0.10f * sky * ((sat - 40f) / 40f).coerceIn(0f, 1f)
+                boost *= 1f - 0.12f * water * strong
+                boost *= 1f - 0.15f * veg * strong
+                // the deepest shade is where a cast lives; above it the colour is his
+                val keep = 0.70f + 0.30f * min(1f, yv / 110f)
                 cb[j] = cl8fs(128 + b * boost * keep)
                 cr[j] = cl8fs(128 + r * boost * keep)
             }
@@ -786,7 +906,8 @@ object Enhance {
         prot: Protect,
         cb: ShortArray,
         cr: ShortArray,
-        amount: Float
+        amount: Float,
+        noise: Double
     ) {
         val hw = (w + 1) / 2
         val hh = (h + 1) / 2
@@ -818,9 +939,16 @@ object Enhance {
                 val sky = skyWeight(o, cb[i].toInt(), cr[i].toInt(), row.toFloat() / h)
                 val water = waterWeight(o, cb[i].toInt(), cr[i].toInt(), sky)
                 // sharpening a flat sky or a still surface only sharpens its noise
-                val a = amount * (1f - 0.82f * p) * (1f - 0.50f * sky) * (1f - 0.30f * water)
-                if (a <= 0.01f) continue
+                var a = amount * (1f - 0.82f * p) * (1f - 0.50f * sky) * (1f - 0.30f * water)
+                // shadow detail recovery: the blur this pass already computed is the local
+                // average, so the difference from it is the structure the dark is hiding.
+                // Boosting it there brings detail back without lifting the whole frame.
+                val sh = ((95f - o) / 95f).coerceIn(0f, 1f)
+                if (sh > 0f) a *= 1f + 0.75f * sh
                 val mag = abs(d)
+                // in the dark, only structure clearly above the grain is worth boosting
+                if (mag < max(2.5f, (noise * 2.0).toFloat()) && sh > 0.25f) a *= 0.25f
+                if (a <= 0.01f) continue
                 val g = if (mag <= thr) mag else thr + (mag - thr) * 0.30f
                 val nd = if (d < 0f) -g else g
                 var v = o + a * nd
@@ -964,19 +1092,45 @@ object Enhance {
         }
     }
 
+    /**
+     * Last check, and it only ever pulls a frame down.
+     *
+     * It used to judge the mean: anything darker than 72 was multiplied up toward 88 and
+     * anything brighter was pulled toward 152. On a night shot that was a second, blind
+     * brightness multiply on top of the tone curve - brightness with no processing behind
+     * it - and on a white page it greyed the paper. Clipping is the real fault, so that is
+     * what this looks at now, and a frame with no clipped highlights comes back untouched.
+     */
     private fun finalCheck(pix: IntArray, w: Int, h: Int) {
         val n = w * h
-        var s = 0.0
+        val hist = IntArray(256)
         var i = 0
         while (i < n) {
             val c = pix[i]
-            s += chan(c, 16) * 0.299 + chan(c, 8) * 0.587 + chan(c, 0) * 0.114
+            val l = (chan(c, 16) * 0.299f + chan(c, 8) * 0.587f + chan(c, 0) * 0.114f).toInt()
+            hist[l.coerceIn(0, 255)]++
             i++
         }
-        val mean = s / n
-        if (mean in 72.0..162.0) return
-        val target = if (mean > 162.0) 152.0 else 88.0
-        val k = (target / mean).coerceIn(0.86, 1.16)
+        var clipped = 0L
+        var v = 253
+        while (v < 256) {
+            clipped += hist[v]
+            v++
+        }
+        if (clipped.toDouble() / n < 0.01) return
+        var acc = 0L
+        var hi = 255
+        v = 0
+        while (v < 256) {
+            acc += hist[v]
+            if (acc >= n * 0.995) {
+                hi = v
+                break
+            }
+            v++
+        }
+        if (hi <= 250) return
+        val k = (250.0 / hi).coerceIn(0.75, 1.0)
         val lut = IntArray(256) { (it * k).roundToInt().coerceIn(0, 255) }
         Par.rows(h) { row ->
             val base = row * w
@@ -991,5 +1145,42 @@ object Enhance {
                 j++
             }
         }
+    }
+
+    /**
+     * What this build can actually recognise, in coverage terms, so the app can say it out
+     * loud instead of implying it understands the whole scene. These are colour and
+     * position cues, not a model: faces and skin, sky, vegetation. Everything else -
+     * animals, buildings, vehicles, furniture, food, materials, reflections - is what the
+     * analyst model is for, and the UI says so.
+     */
+    private fun classify(y: ShortArray, cb: ShortArray, cr: ShortArray, w: Int, h: Int, prot: Protect): String {
+        val n = w * h
+        var sky = 0
+        var veg = 0
+        var skin = 0
+        var i = 0
+        while (i < n) {
+            val yv = y[i].toInt()
+            val cbv = cb[i].toInt()
+            val crv = cr[i].toInt()
+            val row = i / w
+            if (skyWeight(yv, cbv, crv, row.toFloat() / h) > 0.5f) sky++
+            if (vegWeight(yv, cbv, crv) > 0.5f) veg++
+            if (prot.at(i % w, row, cbv, crv, yv) > 0.35f) skin++
+            i++
+        }
+        val sb = StringBuilder()
+        if (sky > n / 200) sb.append("سما ").append(sky * 100 / n).append("%")
+        if (veg > n / 200) {
+            if (sb.isNotEmpty()) sb.append(" · ")
+            sb.append("نبات ").append(veg * 100 / n).append("%")
+        }
+        if (skin > n / 400) {
+            if (sb.isNotEmpty()) sb.append(" · ")
+            sb.append("بشرة/وجوه ").append(skin * 100 / n).append("%")
+        }
+        if (sb.isEmpty()) sb.append("مفيش مناطق معروفة")
+        return "التصنيف المحلي: " + sb
     }
 }

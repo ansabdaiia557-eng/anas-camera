@@ -7,17 +7,28 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 
 /**
  * The processed photo with a draggable seam: the original on the left, the enhanced one
  * on the right, so he can see exactly what the pipeline did instead of taking it on faith.
+ *
+ * One finger drags the seam. Two fingers zoom and pan, so he can get to 1:1 and look at
+ * the grain himself - a comparison you cannot zoom is not a comparison.
  */
 class CompareView(context: Context) : View(context) {
 
     private var before: Bitmap? = null
     private var after: Bitmap? = null
     private var split = 0.5f
+
+    private var zoom = 1f
+    private var panX = 0f
+    private var panY = 0f
+    private var lastX = 0f
+    private var lastY = 0f
+    private var pinching = false
 
     private val img = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
     private val seam = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -37,10 +48,55 @@ class CompareView(context: Context) : View(context) {
     }
     private val dst = RectF()
 
+    private val scaler = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+            pinching = true
+            return true
+        }
+
+        override fun onScale(detector: ScaleGestureDetector): Boolean {
+            val next = (zoom * detector.scaleFactor).coerceIn(1f, 8f)
+            if (next != zoom) {
+                // keep whatever was under his fingers under his fingers
+                val fx = detector.focusX - width / 2f - panX
+                val fy = detector.focusY - height / 2f - panY
+                val r = next / zoom
+                panX -= fx * (r - 1f)
+                panY -= fy * (r - 1f)
+                zoom = next
+                clampPan()
+                invalidate()
+            }
+            return true
+        }
+
+        override fun onScaleEnd(detector: ScaleGestureDetector) {
+            pinching = false
+            lastX = detector.focusX
+            lastY = detector.focusY
+        }
+    })
+
     fun set(before: Bitmap, after: Bitmap) {
         this.before = before
         this.after = after
+        zoom = 1f
+        panX = 0f
+        panY = 0f
         invalidate()
+    }
+
+    private fun baseScale(a: Bitmap): Float = minOf(width.toFloat() / a.width, height.toFloat() / a.height)
+
+    private fun clampPan() {
+        val a = after ?: return
+        val s = baseScale(a) * zoom
+        val dw = a.width * s
+        val dh = a.height * s
+        val mx = maxOf(0f, (dw - width) / 2f)
+        val my = maxOf(0f, (dh - height) / 2f)
+        panX = panX.coerceIn(-mx, mx)
+        panY = panY.coerceIn(-my, my)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -48,10 +104,12 @@ class CompareView(context: Context) : View(context) {
         val b = before ?: return
         val cw = width.toFloat()
         val ch = height.toFloat()
-        val sc = minOf(cw / a.width, ch / a.height)
+        val sc = baseScale(a) * zoom
         val dw = a.width * sc
         val dh = a.height * sc
-        dst.set((cw - dw) / 2f, (ch - dh) / 2f, (cw + dw) / 2f, (ch + dh) / 2f)
+        val left = (cw - dw) / 2f + panX
+        val top = (ch - dh) / 2f + panY
+        dst.set(left, top, left + dw, top + dh)
 
         canvas.drawBitmap(a, null, dst, img)
         val seamX = dst.left + dst.width() * split
@@ -64,12 +122,53 @@ class CompareView(context: Context) : View(context) {
         canvas.drawCircle(seamX, dst.centerY(), 26f, knob)
         canvas.drawText("قبل", dst.left + 24f, dst.top + 60f, text)
         canvas.drawText("بعد", dst.right - 130f, dst.top + 60f, text)
+        if (zoom > 1.02f) {
+            canvas.drawText("×" + (Math.round(zoom * 10) / 10f), dst.left + 24f, dst.bottom - 30f, text)
+        }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (width <= 0) return false
-        split = (event.x / width).coerceIn(0.02f, 0.98f)
-        invalidate()
+        scaler.onTouchEvent(event)
+
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                lastX = event.x
+                lastY = event.y
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                lastX = event.focusX
+                lastY = event.focusY
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (event.pointerCount >= 2) {
+                    // two fingers move the picture, one finger moves the seam
+                    panX += event.focusX - lastX
+                    panY += event.focusY - lastY
+                    lastX = event.focusX
+                    lastY = event.focusY
+                    clampPan()
+                    invalidate()
+                } else if (!pinching && zoom <= 1.02f) {
+                    split = (event.x / width).coerceIn(0.02f, 0.98f)
+                    invalidate()
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                if (event.pointerCount == 1 && zoom > 1.02f) {
+                    panX += event.x - lastX
+                    panY += event.y - lastY
+                    clampPan()
+                    invalidate()
+                }
+                performClick()
+            }
+        }
+        return true
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
         return true
     }
 }
