@@ -29,6 +29,7 @@ class CompareView(context: Context) : View(context) {
     private var lastX = 0f
     private var lastY = 0f
     private var pinching = false
+    private var lastTapAt = 0L
 
     private val img = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
     private val seam = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -149,6 +150,21 @@ class CompareView(context: Context) : View(context) {
             MotionEvent.ACTION_DOWN -> {
                 lastX = event.x
                 lastY = event.y
+                // double tap jumps to 2.5x and back: a second way in, for anyone who does
+                // not know to pinch, and the proof that zoom is alive
+                val now = System.currentTimeMillis()
+                if (now - lastTapAt in 1..280) {
+                    zoom = if (zoom > 1.2f) 1f else 2.5f
+                    if (zoom <= 1.02f) {
+                        panX = 0f
+                        panY = 0f
+                    }
+                    clampPan()
+                    invalidate()
+                    lastTapAt = 0L
+                } else {
+                    lastTapAt = now
+                }
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 lastX = fx(event)
@@ -163,7 +179,15 @@ class CompareView(context: Context) : View(context) {
                     lastY = fy(event)
                     clampPan()
                     invalidate()
-                } else if (!pinching && zoom <= 1.02f) {
+                } else if (!pinching && zoom > 1.02f) {
+                    // zoomed in: one finger moves the picture
+                    panX += event.x - lastX
+                    panY += event.y - lastY
+                    lastX = event.x
+                    lastY = event.y
+                    clampPan()
+                    invalidate()
+                } else if (!pinching) {
                     split = (event.x / width).coerceIn(0.02f, 0.98f)
                     invalidate()
                 }

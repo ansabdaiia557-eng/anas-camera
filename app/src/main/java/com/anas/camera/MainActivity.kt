@@ -52,6 +52,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var thumb: ImageView
     private lateinit var flashBtn: TextView
     private lateinit var upscaleBtn: TextView
+    private lateinit var zoomPill: TextView
     private lateinit var progressLayer: FrameLayout
     private lateinit var progressText: TextView
     private lateinit var progressBar: ProgressBar
@@ -114,26 +115,45 @@ class MainActivity : ComponentActivity() {
         previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
         root.addView(previewView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
-        // pinch to zoom the viewfinder: a camera that cannot get closer is useless on a
-        // shop shelf or a sign, and digital zoom on a photo you already took is worse
+        // Zoom: pinch on the viewfinder, or double-tap to jump between 1x and 2x. The ratio
+        // is printed on screen while it is above 1x, so "it does nothing" becomes something
+        // he can see instead of something we argue about. The detector hangs off the root
+        // view, not the preview: the preview is a child that can swallow the gesture first.
+        zoomPill = TextView(this)
+        zoomPill.setTextColor(Color.WHITE)
+        zoomPill.textSize = 13f
+        zoomPill.background = rounded(0x40000000, dp(14), 0)
+        zoomPill.setPadding(dp(10), dp(5), dp(10), dp(5))
+        zoomPill.text = "×1"
+        zoomPill.visibility = View.GONE
+        root.addView(
+            zoomPill,
+            FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                gravity = Gravity.BOTTOM or Gravity.START
+                leftMargin = dp(22)
+                bottomMargin = dp(186)
+            }
+        )
+
         val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
-                val cam = camera ?: return false
-                val maxZoom = cam.cameraInfo.zoomState.value?.maxZoomRatio ?: 1f
-                zoom = (zoom * detector.scaleFactor).coerceIn(1f, maxZoom)
-                try {
-                    cam.cameraControl.setZoomRatio(zoom)
-                } catch (e: Throwable) {
-                }
+                applyZoom(zoom * detector.scaleFactor)
                 return true
             }
         })
-        previewView.setOnTouchListener { v, e ->
+        var lastTapAt = 0L
+        root.setOnTouchListener { _, e ->
             pinch.onTouchEvent(e)
-            if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) {
-                v.performClick()
+            if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+                val now = System.currentTimeMillis()
+                if (now - lastTapAt in 1..280) {
+                    applyZoom(if (zoom > 1.2f) 1f else 2f)
+                    lastTapAt = 0L
+                } else {
+                    lastTapAt = now
+                }
             }
-            true
+            false
         }
 
         val top = LinearLayout(this)
@@ -219,6 +239,22 @@ class MainActivity : ComponentActivity() {
         buildProgress()
 
         setContentView(root)
+    }
+
+    private fun applyZoom(z: Float) {
+        val cam = camera
+        val maxZoom = cam?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 8f
+        zoom = z.coerceIn(1f, maxZoom.coerceAtLeast(1f))
+        if (cam != null) {
+            try {
+                cam.cameraControl.setZoomRatio(zoom)
+            } catch (e: Throwable) {
+            }
+        }
+        if (this::zoomPill.isInitialized) {
+            zoomPill.text = "×" + (Math.round(zoom * 10) / 10f)
+            zoomPill.visibility = if (zoom > 1.02f) View.VISIBLE else View.GONE
+        }
     }
 
     private fun pill(label: String): TextView {
