@@ -148,15 +148,24 @@ object Enhance {
         onStage(40, "تصحيح الإضاءة")
         val lut = toneCurve(m0)
         applyLut(y, w, h, lut)
+        skyRolloff(y, cb, cr, w, h)
 
         onStage(50, "توازن الأبيض")
         whiteBalance(cb, cr, y, w, h)
+        shadowNeutral(cb, cr, y, w, h)
 
         onStage(58, "ضبط الألوان")
         colorGrade(cb, cr, y, w, h, prot)
 
         onStage(68, "التفاصيل")
-        sharpen(y, w, h, prot, cb, cr, if (m0.sharp < 9.0) 1.15f else 0.85f)
+        // a soft or motion-blurred frame has no fine detail to find, and cranking the
+        // sharpener on it only invents halos
+        val amount = when {
+            m0.sharp < 5.0 -> 0.90f
+            m0.sharp < 9.0 -> 1.15f
+            else -> 0.85f
+        }
+        sharpen(y, w, h, prot, cb, cr, amount)
 
         onStage(80, "دمج الصورة")
         merge(pix, y, cb, cr, w, h)
@@ -517,7 +526,7 @@ object Enhance {
         val span = max(1, wp - bp).toDouble()
         val raw = 0.50 / max(0.12, m.mean / 255.0)
         val gain = 1.0 + (raw.coerceIn(1.0, 1.35) - 1.0) * 0.9
-        val lift = (0.46 - m.mean / 255.0).coerceIn(0.0, 0.11)
+        val lift = (0.46 - m.mean / 255.0).coerceIn(0.0, 0.07)
         val s = (0.10 + max(0.0, 40.0 - m.sd) / 260.0).coerceIn(0.08, 0.20)
         val lut = IntArray(256)
         for (v in 0..255) {
@@ -580,26 +589,108 @@ object Enhance {
         }
     }
 
-    private fun colorGrade(cb: ByteArray, cr: ByteArray, y: ShortArray, w: Int, h: Int, prot: Protect) {
+    /** A sky that is nearly white has no cloud left in it; pull the top end back down. */
+    private fun skyRolloff(y: ShortArray, cb: ByteArray, cr: ByteArray, w: Int, h: Int) {
+        Par.rows(h) { row ->
+            val rowFrac = row.toFloat() / h
+            if (rowFrac >= 0.62f) return@rows
+            val base = row * w
+            for (x in 0 until w) {
+                val i = base + x
+                val yv = y[i].toInt()
+                if (yv > 190 && cb[i].toInt() > 124 && cr[i].toInt() < 134) {
+                    y[i] = (yv - 0.35f * (yv - 190)).roundToInt().toShort()
+                }
+            }
+        }
+    }
+
+    /**
+     * Shade on a phone comes out blue, and lifting it without touching the colour is what
+     * made an earlier build look like it had a blue filter on. This measures the cast where
+     * the picture is dark and pulls it toward neutral there, fading out by mid-grey.
+     */
+    private fun shadowNeutral(cb: ByteArray, cr: ByteArray, y: ShortArray, w: Int, h: Int) {
+        val n = w * h
+        var wsum = 0.0
+        var sb = 0.0
+        var sr = 0.0
+        var i = 0
+        while (i < n) {
+            val v = y[i].toInt()
+            if (v < 150) {
+                val wgt = (150 - v) / 150.0
+                wsum += wgt
+                sb += cb[i].toInt() * wgt
+                sr += cr[i].toInt() * wgt
+            }
+            i++
+        }
+        if (wsum < 500.0) return
+        val gb0 = (128.0 / max(1.0, sb / wsum)).coerceIn(0.90, 1.12)
+        val gr0 = (128.0 / max(1.0, sr / wsum)).coerceIn(0.90, 1.12)
+        val gb = (1.0 + (gb0 - 1.0) * 0.85).toFloat()
+        val gr = (1.0 + (gr0 - 1.0) * 0.85).toFloat()
+        if (abs(gb - 1f) < 0.005f && abs(gr - 1f) < 0.005f) return
         Par.rows(h) { row ->
             val base = row * w
             for (x in 0 until w) {
+                val i2 = base + x
+                val v = y[i2].toInt()
+                if (v < 150) {
+                    val wgt = ((150 - v) / 80f).coerceAtMost(1f)
+                    cb[i2] = cl8f((cb[i2].toInt() - 128) * (1f + (gb - 1f) * wgt) + 128)
+                    cr[i2] = cl8f((cr[i2].toInt() - 128) * (1f + (gr - 1f) * wgt) + 128)
+                }
+            }
+        }
+    }
+
+    private fun colorGrade(cb: ByteArray, cr: ByteArray, y: ShortArray, w: Int, h: Int, prot: Protect) {
+        Par.rows(h) { row ->
+            val base = row * w
+            val rowFrac = row.toFloat() / h
+            for (x in 0 until w) {
                 val j = base + x
-                val b = cb[j].toInt() - 128
-                val r = cr[j].toInt() - 128
+                val cbv = cb[j].toInt()
+                val crv = cr[j].toInt()
+                val yv = y[j].toInt()
+                val b = cbv - 128
+                val r = crv - 128
                 val sat = sqrt((b * b + r * r).toDouble()).toFloat()
                 if (sat < 2.5f) continue
-                val p = prot.at(x, row, cb[j].toInt(), cr[j].toInt(), y[j].toInt())
+                val p = prot.at(x, row, cbv, crv, yv)
+                val sky = skyWeight(yv, cbv, crv, rowFrac)
+                val water = waterWeight(yv, cbv, crv, sky)
+                val veg = vegWeight(yv, cbv, crv)
                 var boost = 1f + 0.15f * (1f - min(1f, sat / 60f))
                 boost *= 1f - 0.35f * p
+                // a sky pushed as hard as grass goes electric, and grass pushed as hard as
+                // a wall goes neon: each region gets its own ceiling
+                boost *= 1f - 0.45f * sky
+                boost *= 1f - 0.25f * water
+                boost *= 1f - 0.30f * veg
                 // shade goes blue-cyan on a phone; lifting it without pulling the colour
                 // back to neutral is what makes a fixed shadow look like a filter
-                val keep = 0.45f + 0.55f * min(1f, y[j].toInt() / 120f)
+                val keep = 0.35f + 0.65f * min(1f, yv / 140f)
                 cb[j] = cl8f(128 + b * boost * keep)
                 cr[j] = cl8f(128 + r * boost * keep)
             }
         }
     }
+
+    // Which part of the picture a pixel belongs to, from colour and height alone. No model
+    // ships in the APK, so these are the honest cues: a sky is bright, blue and high in the
+    // frame; water is blue and not a sky; vegetation is the one region that is low in red.
+
+    private fun skyWeight(y: Int, cb: Int, cr: Int, rowFrac: Float): Float =
+        if (y > 138 && cb > 124 && cr < 134 && rowFrac < 0.62f) 1f else 0f
+
+    private fun waterWeight(y: Int, cb: Int, cr: Int, sky: Float): Float =
+        if (sky < 0.5f && cb > 132 && cr < 126 && y > 40 && y < 190) 1f else 0f
+
+    private fun vegWeight(y: Int, cb: Int, cr: Int): Float =
+        if (cb < 126 && cr < 124 && y > 25 && y < 205) 1f else 0f
 
     // ------------------------------------------------------------- 7. detail, faces
 
@@ -639,7 +730,10 @@ object Enhance {
                 val blur = sampleBilinear(small, hw, hh, x / 2f, row / 2f)
                 val d = o - blur
                 val p = prot.at(x, row, cb[i].toInt(), cr[i].toInt(), o)
-                val a = amount * (1f - 0.82f * p)
+                val sky = skyWeight(o, cb[i].toInt(), cr[i].toInt(), row.toFloat() / h)
+                val water = waterWeight(o, cb[i].toInt(), cr[i].toInt(), sky)
+                // sharpening a flat sky or a still surface only sharpens its noise
+                val a = amount * (1f - 0.82f * p) * (1f - 0.50f * sky) * (1f - 0.30f * water)
                 if (a <= 0.01f) continue
                 val mag = abs(d)
                 val g = if (mag <= thr) mag else thr + (mag - thr) * 0.30f
