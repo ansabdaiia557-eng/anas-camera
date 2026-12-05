@@ -51,7 +51,18 @@ internal object Par {
 
 internal fun cl8(v: Int): Byte = (if (v < 0) 0 else if (v > 255) 255 else v).toByte()
 
-internal fun cl8f(v: Float): Byte = cl8(v.roundToInt())
+internal fun cl8fs(v: Float): Byte = cl8(v.roundToInt())
+
+/**
+ * Chroma is 0..255 and lives in a ShortArray, never a ByteArray.
+ *
+ * A signed Byte wraps at 128, so half of every chroma plane (everything above neutral)
+ * came back negative and the picture came out as one flat hue. The short keeps the range
+ * honest, which is what this whole colour path depends on.
+ */
+internal fun cl8s(v: Int): Short = (if (v < 0) 0 else if (v > 255) 255 else v).toShort()
+
+internal fun cl8fs(v: Float): Short = cl8s(v.roundToInt())
 
 /** Spatial weights for the 5-tap filters, index = distance from the centre pixel. */
 private val SPAT = floatArrayOf(1f, 0.78f, 0.42f)
@@ -101,7 +112,12 @@ private class Protect(private val boxes: FloatArray, private val count: Int) {
     }
 }
 
-class EnhanceResult(val bmp: Bitmap, val notes: List<String>, val ms: Long)
+class EnhanceResult(
+    val bmp: Bitmap,
+    val notes: List<String>,
+    val ms: Long,
+    val rejected: Boolean = false
+)
 
 /**
  * The pipeline he asked for, in his order, on the phone and with no network involved.
@@ -117,6 +133,34 @@ class EnhanceResult(val bmp: Bitmap, val notes: List<String>, val ms: Long)
 object Enhance {
 
     fun run(src: Bitmap, allowUpscale: Boolean, onStage: (Int, String) -> Unit): EnhanceResult {
+        val first = pass(src, allowUpscale, onStage, false)
+        if (!first.suspect) return EnhanceResult(first.bmp, first.notes, first.ms, false)
+
+        // The result moved far enough from the original that it is not a fix any more.
+        // Redo it with the colour path switched off: tone and detail only, hue untouched.
+        onStage(90, "نسخة أهدى")
+        val safe = pass(src, false, onStage, true)
+        if (!safe.suspect) {
+            val notes = ArrayList<String>()
+            notes.add("النسخة الكاملة بعّدت عن الأصل، فاتعملت نسخة أهدى")
+            notes.addAll(safe.notes)
+            return EnhanceResult(safe.bmp, notes, first.ms + safe.ms, false)
+        }
+
+        // Still wrong: hand the original back rather than write a ruined file.
+        val notes = ArrayList<String>()
+        notes.add("الصورة دي مش مناسبة للتحسين، الأصل اتحفظ زي ما هو")
+        return EnhanceResult(src, notes, first.ms + safe.ms, true)
+    }
+
+    private class Pass(val bmp: Bitmap, val notes: List<String>, val ms: Long, val suspect: Boolean)
+
+    private fun pass(
+        src: Bitmap,
+        allowUpscale: Boolean,
+        onStage: (Int, String) -> Unit,
+        conservative: Boolean
+    ): Pass {
         val t0 = System.currentTimeMillis()
         val notes = ArrayList<String>()
         val w = src.width
@@ -126,11 +170,12 @@ object Enhance {
         onStage(4, "قراءة الصورة")
         val pix = IntArray(n)
         src.getPixels(pix, 0, w, 0, 0, w, h)
+        val before = means(pix, w, h)
 
         onStage(8, "تحليل الصورة")
         val y = ShortArray(n)
-        val cb = ByteArray(n)
-        val cr = ByteArray(n)
+        val cb = ShortArray(n)
+        val cr = ShortArray(n)
         split(pix, y, cb, cr, w, h)
         val m0 = analyze(y, w, h)
         notes.add("إضاءة " + pct(m0.mean) + " · تباين " + pct(m0.sd))
@@ -146,21 +191,25 @@ object Enhance {
         deblock(y, w, h)
 
         onStage(40, "تصحيح الإضاءة")
-        val lut = toneCurve(m0)
-        applyLut(y, w, h, lut)
-        skyRolloff(y, cb, cr, w, h)
+        applyLut(y, w, h, toneCurve(m0, conservative))
 
-        onStage(50, "توازن الأبيض")
-        whiteBalance(cb, cr, y, w, h)
-        shadowNeutral(cb, cr, y, w, h)
+        if (!conservative) {
+            skyRolloff(y, cb, cr, w, h)
 
-        onStage(58, "ضبط الألوان")
-        colorGrade(cb, cr, y, w, h, prot)
+            onStage(50, "توازن الأبيض")
+            whiteBalance(cb, cr, y, w, h)
+            shadowNeutral(cb, cr, y, w, h)
+
+            onStage(58, "ضبط الألوان")
+            colorGrade(cb, cr, y, w, h, prot)
+        }
 
         onStage(68, "التفاصيل")
         // a soft or motion-blurred frame has no fine detail to find, and cranking the
         // sharpener on it only invents halos
-        val amount = when {
+        val amount = if (conservative) {
+            0.70f
+        } else when {
             m0.sharp < 5.0 -> 0.90f
             m0.sharp < 9.0 -> 1.15f
             else -> 0.85f
@@ -195,17 +244,53 @@ object Enhance {
         onStage(94, "المراجعة الأخيرة")
         finalCheck(outPix, outW, outH)
 
+        // The guard: a photo that comes back a different colour is a bug, not an edit.
+        val after = means(pix, w, h)
+        val delta = max(
+            max(abs(after[0] - before[0]), abs(after[1] - before[1])),
+            abs(after[2] - before[2])
+        )
+        val colourRan = after[3] > before[3] * 1.8f && before[3] > 2f
+        val suspect = delta > 24f || colourRan
+
         onStage(97, "حفظ النسخة")
         val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
         out.setPixels(outPix, 0, outW, 0, 0, outW, outH)
-        return EnhanceResult(out, notes, System.currentTimeMillis() - t0)
+        return Pass(out, notes, System.currentTimeMillis() - t0, suspect)
+    }
+
+    /** Mean red, green, blue and mean colour spread, for the guard. */
+    private fun means(pix: IntArray, w: Int, h: Int): FloatArray {
+        val n = w * h
+        var r = 0.0
+        var g = 0.0
+        var b = 0.0
+        var spread = 0.0
+        var i = 0
+        while (i < n) {
+            val c = pix[i]
+            val rr = (c ushr 16) and 0xFF
+            val gg = (c ushr 8) and 0xFF
+            val bb = c and 0xFF
+            r += rr
+            g += gg
+            b += bb
+            spread += (maxOf(rr, gg, bb) - minOf(rr, gg, bb))
+            i++
+        }
+        return floatArrayOf(
+            (r / n).toFloat(),
+            (g / n).toFloat(),
+            (b / n).toFloat(),
+            (spread / n).toFloat()
+        )
     }
 
     private fun pct(v: Double): String = Math.round(v / 255.0 * 100).toString() + "%"
 
     // ---------------------------------------------------------------- 1. analysis
 
-    private fun split(pix: IntArray, y: ShortArray, cb: ByteArray, cr: ByteArray, w: Int, h: Int) {
+    private fun split(pix: IntArray, y: ShortArray, cb: ShortArray, cr: ShortArray, w: Int, h: Int) {
         Par.rows(h) { row ->
             val base = row * w
             var i = base
@@ -217,8 +302,8 @@ object Enhance {
                 val b = c and 0xFF
                 val l = (r * 77 + g * 150 + b * 29) shr 8
                 y[i] = l.toShort()
-                cb[i] = cl8(128 + ((b - l) * 564) / 1000)
-                cr[i] = cl8(128 + ((r - l) * 713) / 1000)
+                cb[i] = cl8s(128 + ((b - l) * 564) / 1000)
+                cr[i] = cl8s(128 + ((r - l) * 713) / 1000)
                 i++
             }
         }
@@ -369,12 +454,12 @@ object Enhance {
 
     // ------------------------------------------------------- 2 + 3. denoise, artifacts
 
-    private fun denoiseChroma(cb: ByteArray, cr: ByteArray, w: Int, h: Int) {
+    private fun denoiseChroma(cb: ShortArray, cr: ShortArray, w: Int, h: Int) {
         val sig = 9f
         val lut = FloatArray(256) { exp(-it / sig).toFloat() }
         val n = w * h
-        val cbT = ByteArray(n)
-        val crT = ByteArray(n)
+        val cbT = ShortArray(n)
+        val crT = ShortArray(n)
 
         Par.rows(h) { row ->
             val base = row * w
@@ -397,8 +482,8 @@ object Enhance {
                     }
                     k++
                 }
-                cbT[i] = if (wsum > 0f) cl8f(acb / wsum) else cb[i]
-                crT[i] = if (wsum > 0f) cl8f(acr / wsum) else cr[i]
+                cbT[i] = if (wsum > 0f) cl8fs(acb / wsum) else cb[i]
+                crT[i] = if (wsum > 0f) cl8fs(acr / wsum) else cr[i]
             }
         }
 
@@ -423,8 +508,8 @@ object Enhance {
                     }
                     k++
                 }
-                cb[i] = if (wsum > 0f) cl8f(acb / wsum) else cbT[i]
-                cr[i] = if (wsum > 0f) cl8f(acr / wsum) else crT[i]
+                cb[i] = if (wsum > 0f) cl8fs(acb / wsum) else cbT[i]
+                cr[i] = if (wsum > 0f) cl8fs(acr / wsum) else crT[i]
             }
         }
     }
@@ -435,8 +520,8 @@ object Enhance {
         h: Int,
         noise: Double,
         prot: Protect,
-        cb: ByteArray,
-        cr: ByteArray
+        cb: ShortArray,
+        cr: ShortArray
     ) {
         val sig = max(5f, (noise * 2.0).toFloat())
         val lut = FloatArray(256) { exp(-it / sig).toFloat() }
@@ -517,7 +602,7 @@ object Enhance {
 
     // ------------------------------------------------------------ 4. exposure, tone
 
-    private fun toneCurve(m: Measure): IntArray {
+    private fun toneCurve(m: Measure, conservative: Boolean): IntArray {
         // never darken a photo that is already exposed: the gain only ever lifts, and a
         // photo sitting at a good mid-grey comes back within a couple of points of where
         // it started. What it does fix is a blown sky and a dead shadow.
@@ -525,8 +610,10 @@ object Enhance {
         val wp = max(m.p99, 240)
         val span = max(1, wp - bp).toDouble()
         val raw = 0.50 / max(0.12, m.mean / 255.0)
-        val gain = 1.0 + (raw.coerceIn(1.0, 1.35) - 1.0) * 0.9
-        val lift = (0.46 - m.mean / 255.0).coerceIn(0.0, 0.07)
+        val top = if (conservative) 1.18 else 1.35
+        val gain = 1.0 + (raw.coerceIn(1.0, top) - 1.0) * 0.9
+        val liftTop = if (conservative) 0.04 else 0.07
+        val lift = (0.46 - m.mean / 255.0).coerceIn(0.0, liftTop)
         val s = (0.10 + max(0.0, 40.0 - m.sd) / 260.0).coerceIn(0.08, 0.20)
         val lut = IntArray(256)
         for (v in 0..255) {
@@ -555,7 +642,7 @@ object Enhance {
 
     // ------------------------------------------------- 5 + 6. white balance, colour
 
-    private fun whiteBalance(cb: ByteArray, cr: ByteArray, y: ShortArray, w: Int, h: Int) {
+    private fun whiteBalance(cb: ShortArray, cr: ShortArray, y: ShortArray, w: Int, h: Int) {
         val n = w * h
         var sb = 0.0
         var sr = 0.0
@@ -583,14 +670,14 @@ object Enhance {
             val base = row * w
             for (x in 0 until w) {
                 val j = base + x
-                cb[j] = cl8f((cb[j].toInt() - 128) * gb + 128)
-                cr[j] = cl8f((cr[j].toInt() - 128) * gr + 128)
+                cb[j] = cl8fs((cb[j].toInt() - 128) * gb + 128)
+                cr[j] = cl8fs((cr[j].toInt() - 128) * gr + 128)
             }
         }
     }
 
     /** A sky that is nearly white has no cloud left in it; pull the top end back down. */
-    private fun skyRolloff(y: ShortArray, cb: ByteArray, cr: ByteArray, w: Int, h: Int) {
+    private fun skyRolloff(y: ShortArray, cb: ShortArray, cr: ShortArray, w: Int, h: Int) {
         Par.rows(h) { row ->
             val rowFrac = row.toFloat() / h
             if (rowFrac >= 0.62f) return@rows
@@ -610,7 +697,7 @@ object Enhance {
      * made an earlier build look like it had a blue filter on. This measures the cast where
      * the picture is dark and pulls it toward neutral there, fading out by mid-grey.
      */
-    private fun shadowNeutral(cb: ByteArray, cr: ByteArray, y: ShortArray, w: Int, h: Int) {
+    private fun shadowNeutral(cb: ShortArray, cr: ShortArray, y: ShortArray, w: Int, h: Int) {
         val n = w * h
         var wsum = 0.0
         var sb = 0.0
@@ -639,14 +726,14 @@ object Enhance {
                 val v = y[i2].toInt()
                 if (v < 150) {
                     val wgt = ((150 - v) / 80f).coerceAtMost(1f)
-                    cb[i2] = cl8f((cb[i2].toInt() - 128) * (1f + (gb - 1f) * wgt) + 128)
-                    cr[i2] = cl8f((cr[i2].toInt() - 128) * (1f + (gr - 1f) * wgt) + 128)
+                    cb[i2] = cl8fs((cb[i2].toInt() - 128) * (1f + (gb - 1f) * wgt) + 128)
+                    cr[i2] = cl8fs((cr[i2].toInt() - 128) * (1f + (gr - 1f) * wgt) + 128)
                 }
             }
         }
     }
 
-    private fun colorGrade(cb: ByteArray, cr: ByteArray, y: ShortArray, w: Int, h: Int, prot: Protect) {
+    private fun colorGrade(cb: ShortArray, cr: ShortArray, y: ShortArray, w: Int, h: Int, prot: Protect) {
         Par.rows(h) { row ->
             val base = row * w
             val rowFrac = row.toFloat() / h
@@ -673,8 +760,8 @@ object Enhance {
                 // shade goes blue-cyan on a phone; lifting it without pulling the colour
                 // back to neutral is what makes a fixed shadow look like a filter
                 val keep = 0.35f + 0.65f * min(1f, yv / 140f)
-                cb[j] = cl8f(128 + b * boost * keep)
-                cr[j] = cl8f(128 + r * boost * keep)
+                cb[j] = cl8fs(128 + b * boost * keep)
+                cr[j] = cl8fs(128 + r * boost * keep)
             }
         }
     }
@@ -699,8 +786,8 @@ object Enhance {
         w: Int,
         h: Int,
         prot: Protect,
-        cb: ByteArray,
-        cr: ByteArray,
+        cb: ShortArray,
+        cr: ShortArray,
         amount: Float
     ) {
         val hw = (w + 1) / 2
@@ -858,7 +945,7 @@ object Enhance {
 
     // ---------------------------------------------------------------- 9. merge, check
 
-    private fun merge(pix: IntArray, y: ShortArray, cb: ByteArray, cr: ByteArray, w: Int, h: Int) {
+    private fun merge(pix: IntArray, y: ShortArray, cb: ShortArray, cr: ShortArray, w: Int, h: Int) {
         Par.rows(h) { row ->
             val base = row * w
             var i = base

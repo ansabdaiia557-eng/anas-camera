@@ -390,6 +390,19 @@ class MainActivity : ComponentActivity() {
             return
         }
 
+        if (enhanced.rejected) {
+            // the pipeline refused its own result: the original is already saved, so there
+            // is nothing else to write and nothing ruined to hand him
+            ui.post {
+                busy = false
+                shutter.alpha = 1f
+                hideProgress()
+                toast("الصورة دي مش مناسبة للتحسين، الأصل اتحفظ زي ما هو")
+            }
+            if (src !== enhanced.bmp) try { src.recycle() } catch (e: Throwable) {}
+            return
+        }
+
         ui.post { showProgress(99, "بحفظ الصورة") }
 
         var uri: Uri? = null
