@@ -287,7 +287,7 @@ object Enhance {
         // A dark frame is judged differently from a bright one: opening a night shot moves
         // the average by more than any fixed number, and holding dark frames to a bright
         // frame's limit was what pushed every night photo onto the flat fallback path.
-        val suspect = suspect(before, means(pix, w, h))
+        val suspect = suspect(before, means(pix, w, h), m0, m1)
 
         onStage(97, "حفظ النسخة")
         val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
@@ -298,18 +298,16 @@ object Enhance {
     /**
      * Is this result a different photograph, or the same one improved?
      *
-     * The failure worth catching is a frame that came back one saturated hue, and that
-     * shows up in chromaticity, not in brightness. So: a big hue move fails, a saturation
-     * explosion fails, and brightness only fails when it leaves a wide range for the
-     * lighting class the frame is in.
+     * The failure worth catching is a frame that came back one saturated hue - that is
+     * what the green frame was - and it shows in chromaticity. Brightness is not evidence
+     * of a fault: a night frame that gains a stop and a half is the job. So the tests are
+     * hue drift, saturation exploding, the structure being gone, and the blacks lifted
+     * into a veil. A frame that keeps its hue, its detail and its black point may take as
+     * large a tone change as the scene needs.
      */
-    private fun suspect(before: FloatArray, after: FloatArray): Boolean {
+    private fun suspect(before: FloatArray, after: FloatArray, m0: Measure, m1: Measure): Boolean {
         val bl = before[0] * 0.299f + before[1] * 0.587f + before[2] * 0.114f
         val al = after[0] * 0.299f + after[1] * 0.587f + after[2] * 0.114f
-        val delta = max(
-            max(abs(after[0] - before[0]), abs(after[1] - before[1])),
-            abs(after[2] - before[2])
-        )
         val sb = before[0] + before[1] + before[2]
         val sa = after[0] + after[1] + after[2]
         var hue = 0f
@@ -319,14 +317,13 @@ object Enhance {
                 abs(after[2] / sa - before[2] / sb)
             )
         }
-        val satRan = after[3] > before[3] * 1.5f && before[3] > 2f
-        val hueBroken = hue > 0.12f || (hue > 0.03f && satRan)
+        // an explosion in colour, not a small gain on a frame that had almost none
+        val satRan = after[3] > before[3] * 1.5f && after[3] > before[3] + 5f
+        val hueBroken = hue > 0.12f || (hue > 0.04f && satRan)
         val rel = if (bl > 1f) al / bl else 1f
-        return if (bl < 90f) {
-            hueBroken || rel < 0.60f || rel > 2.10f
-        } else {
-            hueBroken || delta > 24f || rel > 1.45f
-        }
+        val structureLost = m1.sharp < m0.sharp * 0.70
+        val veiled = m1.p1 > max(8, m0.p1 + 10)
+        return hueBroken || rel < 0.55f || rel > 2.4f || structureLost || veiled
     }
 
     /** Mean red, green, blue and mean colour spread, for the guard. */
@@ -722,7 +719,7 @@ object Enhance {
         val bp = min(m.p1, 8)
         val wp = max(m.p99, 240)
         val span = max(1, wp - bp).toDouble()
-        val dark = ((110.0 - m.mean) / 110.0).coerceIn(0.0, 1.0)
+        val dark = ((115.0 - m.p50) / 115.0).coerceIn(0.0, 1.0)
         val gam = 1.0 + (if (conservative) 0.40 else 0.62) * dark
         val toe = min(0.030, max(0.0, bp / 255.0 + 0.008))
         val s = (0.10 + max(0.0, 40.0 - m.sd) / 260.0).coerceIn(0.08, 0.20)

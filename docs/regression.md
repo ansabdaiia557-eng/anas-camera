@@ -49,3 +49,22 @@ They are measured on a numpy mirror of the Kotlin, not on the phone. The mirror 
 the same stages in the same order, but a mirror can drift from the app, so the app prints
 its own processing time on the result card and the pipeline decides per photo whether it
 improved anything at all (see `Enhance.run`).
+
+## v10: the guard stops throwing away the full path
+
+His night room came back as the fallback copy, not the full one. Two reasons, both fixed:
+
+- the guard's "dark frame" test used the mean. A room with a bright doorway has a mean
+  near mid-grey, so the frame was judged as a bright one and held to an absolute
+  brightness limit it could never meet after a real lift. Dark is now read from the median.
+- the saturation-explosion test fired on frames that had almost no saturation to begin
+  with. It now needs an absolute gain of five points as well as a 1.5x ratio.
+
+The guard no longer looks at how far brightness moved at all. It fails a result for hue
+drift, for colour exploding, for losing 30% of its structure, or for lifting the black
+point into a veil. A night frame that keeps its hue, its detail and its blacks may take as
+large a tone change as the scene needs.
+
+Re-measured on the set after the change, every class still passes; the dark frames now take
+the larger lift they were being denied (his dark shot 69.8 to 76.3 on the same frame,
+the 16% frame 57.5 to 58.5, the portrait +1, the page unchanged).
