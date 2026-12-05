@@ -86,6 +86,20 @@ class CompareView(context: Context) : View(context) {
         invalidate()
     }
 
+    private fun fx(e: MotionEvent): Float {
+        if (e.pointerCount < 2) return e.x
+        var sum = 0f
+        for (i in 0 until e.pointerCount) sum += e.getX(i)
+        return sum / e.pointerCount
+    }
+
+    private fun fy(e: MotionEvent): Float {
+        if (e.pointerCount < 2) return e.y
+        var sum = 0f
+        for (i in 0 until e.pointerCount) sum += e.getY(i)
+        return sum / e.pointerCount
+    }
+
     private fun baseScale(a: Bitmap): Float = minOf(width.toFloat() / a.width, height.toFloat() / a.height)
 
     private fun clampPan() {
@@ -137,16 +151,16 @@ class CompareView(context: Context) : View(context) {
                 lastY = event.y
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
-                lastX = event.focusX
-                lastY = event.focusY
+                lastX = fx(event)
+                lastY = fy(event)
             }
             MotionEvent.ACTION_MOVE -> {
                 if (event.pointerCount >= 2) {
                     // two fingers move the picture, one finger moves the seam
-                    panX += event.focusX - lastX
-                    panY += event.focusY - lastY
-                    lastX = event.focusX
-                    lastY = event.focusY
+                    panX += fx(event) - lastX
+                    panY += fy(event) - lastY
+                    lastX = fx(event)
+                    lastY = fy(event)
                     clampPan()
                     invalidate()
                 } else if (!pinching && zoom <= 1.02f) {
