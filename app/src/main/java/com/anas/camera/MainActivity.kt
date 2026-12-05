@@ -1,0 +1,540 @@
+package com.anas.camera
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import java.util.concurrent.Executors
+
+/**
+ * One screen: the viewfinder, a shutter, and whatever the phone just made of the shot.
+ *
+ * Nothing leaves the device. The camera's JPEG is kept exactly as it came, the enhanced
+ * copy is written next to it, and the compare screen is the receipt.
+ */
+class MainActivity : ComponentActivity() {
+
+    private val work = Executors.newSingleThreadExecutor()
+    private val ui = Handler(Looper.getMainLooper())
+
+    private lateinit var root: FrameLayout
+    private lateinit var previewView: PreviewView
+    private lateinit var shutter: View
+    private lateinit var thumb: ImageView
+    private lateinit var flashBtn: TextView
+    private lateinit var upscaleBtn: TextView
+    private lateinit var progressLayer: FrameLayout
+    private lateinit var progressText: TextView
+    private lateinit var progressBar: ProgressBar
+
+    private var provider: ProcessCameraProvider? = null
+    private var capture: ImageCapture? = null
+    private var lens = CameraSelector.LENS_FACING_BACK
+    private var flash = false
+    private var upscale = false
+    private var busy = false
+
+    private var lastBefore: Bitmap? = null
+    private var lastAfter: Bitmap? = null
+    private var lastNotes: List<String> = emptyList()
+    private var lastUri: Uri? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        buildUi()
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            startCamera()
+        } else {
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), 11)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 11 && grantResults.isNotEmpty() &&
+            grantResults[0] == PackageManager.PERMISSION_GRANTED
+        ) {
+            startCamera()
+        } else if (requestCode == 11) {
+            toast("الكاميرا محتاجة إذن من الإعدادات")
+        }
+    }
+
+    override fun onDestroy() {
+        try { provider?.unbindAll() } catch (e: Throwable) {}
+        work.shutdown()
+        super.onDestroy()
+    }
+
+    // ------------------------------------------------------------------------ the screen
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun buildUi() {
+        root = FrameLayout(this)
+        root.setBackgroundColor(Color.BLACK)
+
+        previewView = PreviewView(this)
+        previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
+        root.addView(previewView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        val top = LinearLayout(this)
+        top.orientation = LinearLayout.HORIZONTAL
+        top.gravity = Gravity.CENTER_VERTICAL
+        top.setPadding(dp(18), dp(34), dp(18), 0)
+
+        val title = TextView(this)
+        title.text = "كاميرا أنس"
+        title.setTextColor(Color.WHITE)
+        title.textSize = 17f
+        title.setTypeface(null, android.graphics.Typeface.BOLD)
+        top.addView(title, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+
+        flashBtn = pill("فلاش: مقفول")
+        flashBtn.setOnClickListener {
+            flash = !flash
+            flashBtn.text = if (flash) "فلاش: مفتوح" else "فلاش: مقفول"
+            capture?.flashMode = if (flash) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF
+        }
+        top.addView(flashBtn)
+
+        upscaleBtn = pill("تكبير ×2")
+        upscaleBtn.alpha = 0.55f
+        upscaleBtn.setOnClickListener {
+            upscale = !upscale
+            upscaleBtn.alpha = if (upscale) 1f else 0.55f
+        }
+        val lpUp = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
+        lpUp.marginStart = dp(8)
+        top.addView(upscaleBtn, lpUp)
+
+        root.addView(
+            top,
+            FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { gravity = Gravity.TOP }
+        )
+
+        val bottom = FrameLayout(this)
+        bottom.setPadding(dp(24), 0, dp(24), dp(30))
+
+        shutter = shutterView()
+        bottom.addView(
+            shutter,
+            FrameLayout.LayoutParams(dp(84), dp(84)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM
+            }
+        )
+
+        thumb = ImageView(this)
+        thumb.scaleType = ImageView.ScaleType.CENTER_CROP
+        thumb.background = rounded(0x33FFFFFF, dp(10), 0)
+        thumb.setOnClickListener { openLast() }
+        bottom.addView(
+            thumb,
+            FrameLayout.LayoutParams(dp(56), dp(56)).apply {
+                gravity = Gravity.START or Gravity.BOTTOM
+                bottomMargin = dp(6)
+            }
+        )
+
+        val flip = pill("تبديل")
+        flip.setOnClickListener {
+            lens = if (lens == CameraSelector.LENS_FACING_BACK) {
+                CameraSelector.LENS_FACING_FRONT
+            } else {
+                CameraSelector.LENS_FACING_BACK
+            }
+            provider?.let { bind(it) }
+        }
+        bottom.addView(
+            flip,
+            FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                gravity = Gravity.END or Gravity.BOTTOM
+                bottomMargin = dp(16)
+            }
+        )
+
+        root.addView(
+            bottom,
+            FrameLayout.LayoutParams(MATCH_PARENT, dp(170)).apply { gravity = Gravity.BOTTOM }
+        )
+
+        buildProgress()
+
+        setContentView(root)
+    }
+
+    private fun pill(label: String): TextView {
+        val t = TextView(this)
+        t.text = label
+        t.setTextColor(Color.WHITE)
+        t.textSize = 12.5f
+        t.setPadding(dp(12), dp(7), dp(12), dp(7))
+        t.background = rounded(0x33FFFFFF, dp(14), 0)
+        t.isClickable = true
+        return t
+    }
+
+    private fun rounded(color: Int, radius: Int, stroke: Int): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radius.toFloat()
+            setColor(color)
+            if (stroke > 0) setStroke(1, stroke)
+        }
+
+    private fun shutterView(): View {
+        val holder = FrameLayout(this)
+        val ring = View(this)
+        ring.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.TRANSPARENT)
+            setStroke(dp(4), Color.WHITE)
+        }
+        holder.addView(ring, FrameLayout.LayoutParams(dp(84), dp(84)).apply { gravity = Gravity.CENTER })
+        val core = View(this)
+        core.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.WHITE)
+        }
+        holder.addView(core, FrameLayout.LayoutParams(dp(64), dp(64)).apply { gravity = Gravity.CENTER })
+        holder.isClickable = true
+        holder.setOnClickListener { shoot() }
+        return holder
+    }
+
+    private fun buildProgress() {
+        progressLayer = FrameLayout(this)
+        progressLayer.setBackgroundColor(0xE6000000.toInt())
+        progressLayer.visibility = View.GONE
+
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.gravity = Gravity.CENTER
+
+        progressText = TextView(this)
+        progressText.setTextColor(Color.WHITE)
+        progressText.textSize = 15f
+        progressText.gravity = Gravity.CENTER
+        progressText.text = "بجهّز الصورة"
+        box.addView(progressText)
+
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        progressBar.max = 100
+        val lp = LinearLayout.LayoutParams(dp(220), dp(6))
+        lp.topMargin = dp(16)
+        box.addView(progressBar, lp)
+
+        progressLayer.addView(
+            box,
+            FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { gravity = Gravity.CENTER }
+        )
+        root.addView(progressLayer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+    }
+
+    private fun showProgress(pct: Int, label: String) {
+        progressLayer.visibility = View.VISIBLE
+        progressLayer.bringToFront()
+        progressBar.progress = pct
+        progressText.text = label + "  " + pct + "%"
+    }
+
+    private fun hideProgress() {
+        progressLayer.visibility = View.GONE
+    }
+
+    // ---------------------------------------------------------------------- the camera
+
+    private fun startCamera() {
+        val future = ProcessCameraProvider.getInstance(this)
+        future.addListener({
+            val p = try {
+                future.get()
+            } catch (e: Throwable) {
+                null
+            }
+            if (p == null) {
+                toast("الكاميرا مش راضية تفتح")
+                return@addListener
+            }
+            provider = p
+            bind(p)
+        }, mainExecutor)
+    }
+
+    private fun bind(p: ProcessCameraProvider) {
+        val selector = CameraSelector.Builder().requireLensFacing(lens).build()
+        val preview = Preview.Builder().build()
+        preview.setSurfaceProvider(previewView.surfaceProvider)
+
+        val ic = ImageCapture.Builder()
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .build()
+        ic.flashMode = if (flash) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF
+        capture = ic
+
+        try {
+            p.unbindAll()
+            p.bindToLifecycle(this, selector, preview, ic)
+        } catch (e: Throwable) {
+            toast("الكاميرا مش متاحة")
+        }
+    }
+
+    private fun shoot() {
+        if (busy) return
+        val ic = capture ?: return
+        busy = true
+        shutter.alpha = 0.5f
+        ic.takePicture(work, object : ImageCapture.OnImageCapturedCallback() {
+            override fun onCaptureSuccess(image: ImageProxy) {
+                var bytes: ByteArray? = null
+                var rotation = 0
+                try {
+                    val buf = image.planes[0].buffer
+                    val b = ByteArray(buf.remaining())
+                    buf.get(b)
+                    bytes = b
+                    rotation = image.imageInfo.rotationDegrees
+                } finally {
+                    image.close()
+                }
+                val jpeg = bytes ?: return
+                process(jpeg, rotation)
+            }
+
+            override fun onError(exc: ImageCaptureException) {
+                ui.post {
+                    busy = false
+                    shutter.alpha = 1f
+                    toast("التصوير فشل")
+                }
+            }
+        })
+    }
+
+    // ------------------------------------------------------------------- the pipeline
+
+    private fun process(jpeg: ByteArray, rotation: Int) {
+        val stamp = Store.stamp()
+        ui.post { showProgress(2, "تجهيز الصورة") }
+
+        try {
+            Store.saveOriginal(this, jpeg, stamp)
+        } catch (e: Throwable) {
+            // the enhanced copy still gets saved below
+        }
+
+        var src = decode(jpeg, 1)
+        if (src == null) {
+            fail("الصورة مش مقروءة")
+            return
+        }
+        if (rotation != 0) src = rotate(src, rotation)
+
+        val result: EnhanceResult? = try {
+            Enhance.run(src, upscale) { pct, label -> ui.post { showProgress(pct, label) } }
+        } catch (oom: OutOfMemoryError) {
+            // a 12 MP photo is a lot of memory on a busy phone: drop to half size and go again
+            try { src.recycle() } catch (e: Throwable) {}
+            var small = decode(jpeg, 2)
+            if (small != null && rotation != 0) small = rotate(small, rotation)
+            val half = small
+            if (half == null) {
+                fail("الذاكرة مش كفاية")
+                return
+            }
+            src = half
+            try {
+                Enhance.run(half, false) { pct, label -> ui.post { showProgress(pct, label) } }
+            } catch (t: Throwable) {
+                fail("المعالجة فشلت")
+                return
+            }
+        } catch (t: Throwable) {
+            fail("المعالجة فشلت")
+            return
+        }
+
+        val enhanced = result ?: run {
+            fail("المعالجة فشلت")
+            return
+        }
+
+        ui.post { showProgress(99, "بحفظ الصورة") }
+
+        var uri: Uri? = null
+        try {
+            uri = Store.saveEnhanced(this, enhanced.bmp, stamp, jpeg).uri
+        } catch (e: Throwable) {
+            uri = null
+        }
+
+        val before = scale(src, 1500)
+        val after = scale(enhanced.bmp, 1500)
+        if (before !== src) try { src.recycle() } catch (e: Throwable) {}
+        if (after !== enhanced.bmp) try { enhanced.bmp.recycle() } catch (e: Throwable) {}
+
+        ui.post {
+            busy = false
+            shutter.alpha = 1f
+            hideProgress()
+            lastBefore = before
+            lastAfter = after
+            lastNotes = enhanced.notes
+            lastUri = uri
+            thumb.setImageBitmap(after)
+            openLast()
+            if (uri == null) toast("اتحفظت في المعرض؟ لأ، الحفظ فشل") else toast("اتحفظت في الاستوديو")
+        }
+    }
+
+    private fun fail(msg: String) {
+        ui.post {
+            busy = false
+            shutter.alpha = 1f
+            hideProgress()
+            toast(msg)
+        }
+    }
+
+    private fun decode(jpeg: ByteArray, sample: Int): Bitmap? = try {
+        BitmapFactory.decodeByteArray(
+            jpeg, 0, jpeg.size,
+            BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+        )
+    } catch (e: Throwable) {
+        null
+    }
+
+    private fun rotate(src: Bitmap, deg: Int): Bitmap {
+        if (deg % 360 == 0) return src
+        return try {
+            val m = Matrix().apply { postRotate(deg.toFloat()) }
+            val out = Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
+            if (out !== src) src.recycle()
+            out
+        } catch (e: Throwable) {
+            src
+        }
+    }
+
+    private fun scale(src: Bitmap, maxSide: Int): Bitmap {
+        val longest = maxOf(src.width, src.height)
+        if (longest <= maxSide) return src.copy(Bitmap.Config.ARGB_8888, false) ?: src
+        val f = maxSide.toFloat() / longest
+        val w = (src.width * f).toInt().coerceAtLeast(1)
+        val h = (src.height * f).toInt().coerceAtLeast(1)
+        return try {
+            Bitmap.createScaledBitmap(src, w, h, true)
+        } catch (e: Throwable) {
+            src
+        }
+    }
+
+    // ------------------------------------------------------------------ the result card
+
+    private fun openLast() {
+        val before = lastBefore ?: return
+        val after = lastAfter ?: return
+
+        val layer = FrameLayout(this)
+        layer.setBackgroundColor(0xFF0B0B0D.toInt())
+
+        val cmp = CompareView(this)
+        layer.addView(cmp, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        cmp.set(before, after)
+
+        val info = TextView(this)
+        val notes = ArrayList<String>()
+        notes.add(if (lastUri != null) "اتحفظت في الاستوديو" else "الحفظ فشل")
+        notes.addAll(lastNotes)
+        info.text = notes.joinToString(" · ")
+        info.setTextColor(0xFFB9C0CC.toInt())
+        info.textSize = 12.5f
+        info.setPadding(dp(20), dp(40), dp(20), 0)
+        layer.addView(
+            info,
+            FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { gravity = Gravity.TOP }
+        )
+
+        val bar = LinearLayout(this)
+        bar.orientation = LinearLayout.HORIZONTAL
+        bar.gravity = Gravity.CENTER
+
+        val share = pill("مشاركة")
+        share.setTextColor(Color.WHITE)
+        share.background = rounded(0x22FFFFFF, dp(16), 0x66FFFFFF)
+        share.setPadding(dp(22), dp(11), dp(22), dp(11))
+        share.setOnClickListener { shareLast() }
+        bar.addView(share)
+
+        val back = pill("كاميرا")
+        back.background = rounded(0x22FFFFFF, dp(16), 0x66FFFFFF)
+        back.setPadding(dp(22), dp(11), dp(22), dp(11))
+        back.setOnClickListener { root.removeView(layer) }
+        val lpBack = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
+        lpBack.marginStart = dp(12)
+        bar.addView(back, lpBack)
+
+        layer.addView(
+            bar,
+            FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                gravity = Gravity.BOTTOM
+                bottomMargin = dp(34)
+            }
+        )
+
+        root.addView(layer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+    }
+
+    private fun shareLast() {
+        val uri = lastUri ?: return
+        val i = Intent(Intent.ACTION_SEND).apply {
+            type = "image/jpeg"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            startActivity(Intent.createChooser(i, "مشاركة الصورة"))
+        } catch (e: Throwable) {
+            toast("مفيش تطبيق للمشاركة")
+        }
+    }
+
+    private fun toast(msg: String) {
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+}

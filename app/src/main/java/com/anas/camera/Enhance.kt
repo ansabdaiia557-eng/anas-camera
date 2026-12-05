@@ -1,0 +1,804 @@
+package com.anas.camera
+
+import android.graphics.Bitmap
+import android.media.FaceDetector
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/**
+ * One photo's worth of work, spread over the phone's cores.
+ *
+ * Every pass here walks whole rows and never shares a pixel between threads, so the
+ * result does not depend on how many cores the phone has - only how long it takes.
+ */
+internal object Par {
+    private val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
+    private val pool = Executors.newFixedThreadPool(threads) { r ->
+        Thread(r, "enhance").also { it.isDaemon = true }
+    }
+
+    fun rows(h: Int, body: (Int) -> Unit) {
+        if (h < 96 || threads == 1) {
+            for (row in 0 until h) body(row)
+            return
+        }
+        val latch = CountDownLatch(threads)
+        val band = (h + threads - 1) / threads
+        for (t in 0 until threads) {
+            val from = t * band
+            val to = min(h, from + band)
+            if (from >= to) {
+                latch.countDown()
+                continue
+            }
+            pool.execute {
+                try {
+                    for (row in from until to) body(row)
+                } finally {
+                    latch.countDown()
+                }
+            }
+        }
+        latch.await()
+    }
+}
+
+internal fun cl8(v: Int): Byte = (if (v < 0) 0 else if (v > 255) 255 else v).toByte()
+
+internal fun cl8f(v: Float): Byte = cl8(v.roundToInt())
+
+/** Spatial weights for the 5-tap filters, index = distance from the centre pixel. */
+private val SPAT = floatArrayOf(1f, 0.78f, 0.42f)
+
+/** What the analysis measured. Kept so the app can say what it actually changed. */
+class Measure(
+    var mean: Double = 0.0,
+    var sd: Double = 0.0,
+    var p1: Int = 0,
+    var p50: Int = 128,
+    var p99: Int = 255,
+    var noise: Double = 0.0,
+    var sharp: Double = 0.0,
+    var dark: Double = 0.0,
+    var bright: Double = 0.0
+)
+
+/**
+ * Where the photo holds a face, or skin, as a 0..1 protection strength.
+ *
+ * Faces and skin get less sharpening, less saturation push and a gentler denoise, so a
+ * portrait does not come out with crunchy pores and orange cheeks.
+ */
+private class Protect(private val boxes: FloatArray, private val count: Int) {
+
+    fun at(x: Int, y: Int, cbv: Int, crv: Int, yv: Int): Float {
+        var p = 0f
+        var i = 0
+        while (i < count) {
+            val dx = (x - boxes[i * 4]) / boxes[i * 4 + 2]
+            val dy = (y - boxes[i * 4 + 1]) / boxes[i * 4 + 3]
+            val d2 = dx * dx + dy * dy
+            if (d2 < 1f) {
+                val v = 1f - d2
+                if (v > p) p = v
+            }
+            i++
+        }
+        var s = 0f
+        if (yv in 45..250) {
+            val dcb = (cbv - 105) / 24f
+            val dcr = (crv - 155) / 24f
+            val d2 = dcb * dcb + dcr * dcr
+            if (d2 < 1f) s = (1f - d2) * 0.6f
+        }
+        return if (s > p) s else p
+    }
+}
+
+class EnhanceResult(val bmp: Bitmap, val notes: List<String>, val ms: Long)
+
+/**
+ * The pipeline he asked for, in his order, on the phone and with no network involved.
+ *
+ *  1 analysis          5 tone           9 face protection
+ *  2 denoise           6 white balance 10 upscaling (only when it is worth it)
+ *  3 JPEG artifacts    7 colour        11 final check
+ *  4 exposure          8 detail        12 export at quality 95
+ *
+ * The source bitmap is never modified: the work happens in integer arrays and the result
+ * comes back as a new bitmap.
+ */
+object Enhance {
+
+    fun run(src: Bitmap, allowUpscale: Boolean, onStage: (Int, String) -> Unit): EnhanceResult {
+        val t0 = System.currentTimeMillis()
+        val notes = ArrayList<String>()
+        val w = src.width
+        val h = src.height
+        val n = w * h
+
+        onStage(4, "قراءة الصورة")
+        val pix = IntArray(n)
+        src.getPixels(pix, 0, w, 0, 0, w, h)
+
+        onStage(8, "تحليل الصورة")
+        val y = ShortArray(n)
+        val cb = ByteArray(n)
+        val cr = ByteArray(n)
+        split(pix, y, cb, cr, w, h)
+        val m0 = analyze(y, w, h)
+        notes.add("إضاءة " + pct(m0.mean) + " · تباين " + pct(m0.sd))
+        if (m0.dark > 0.02) notes.add("ظلال مقفولة " + Math.round(m0.dark * 100) + "%")
+        if (m0.bright > 0.02) notes.add("أضواء محروقة " + Math.round(m0.bright * 100) + "%")
+
+        onStage(14, "حماية الوجوه")
+        val prot = findFaces(pix, w, h)
+
+        onStage(20, "إزالة التشويش")
+        denoiseChroma(cb, cr, w, h)
+        denoiseLuma(y, w, h, m0.noise, prot, cb, cr)
+        deblock(y, w, h)
+
+        onStage(40, "تصحيح الإضاءة")
+        val lut = toneCurve(m0)
+        applyLut(y, w, h, lut)
+
+        onStage(50, "توازن الأبيض")
+        whiteBalance(cb, cr, y, w, h)
+
+        onStage(58, "ضبط الألوان")
+        colorGrade(cb, cr, y, w, h, prot)
+
+        onStage(68, "التفاصيل")
+        sharpen(y, w, h, prot, cb, cr, if (m0.sharp < 9.0) 1.15f else 0.85f)
+
+        onStage(80, "دمج الصورة")
+        merge(pix, y, cb, cr, w, h)
+
+        var outW = w
+        var outH = h
+        var outPix = pix
+        if (allowUpscale) {
+            val mp = w.toDouble() * h / 1_000_000.0
+            if (mp < 6.5) {
+                var f = if (mp < 2.5) 2.0 else 1.6
+                if (mp * f * f > 16.0) f = sqrt(16.0 / mp)
+                if (f > 1.05) {
+                    onStage(88, "تكبير الدقة")
+                    val nw = (w * f).toInt()
+                    val nh = (h * f).toInt()
+                    outPix = resize(pix, w, h, nw, nh)
+                    notes.add("التكبير: " + w + "×" + h + " ← " + nw + "×" + nh)
+                    outW = nw
+                    outH = nh
+                }
+            } else {
+                notes.add("التكبير اتخطى: الصورة كبيرة أصلاً")
+            }
+        }
+
+        onStage(94, "المراجعة الأخيرة")
+        finalCheck(outPix, outW, outH)
+
+        onStage(97, "حفظ النسخة")
+        val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        out.setPixels(outPix, 0, outW, 0, 0, outW, outH)
+        return EnhanceResult(out, notes, System.currentTimeMillis() - t0)
+    }
+
+    private fun pct(v: Double): String = Math.round(v / 255.0 * 100).toString() + "%"
+
+    // ---------------------------------------------------------------- 1. analysis
+
+    private fun split(pix: IntArray, y: ShortArray, cb: ByteArray, cr: ByteArray, w: Int, h: Int) {
+        Par.rows(h) { row ->
+            val base = row * w
+            var i = base
+            val end = base + w
+            while (i < end) {
+                val c = pix[i]
+                val r = (c ushr 16) and 0xFF
+                val g = (c ushr 8) and 0xFF
+                val b = c and 0xFF
+                val l = (r * 77 + g * 150 + b * 29) shr 8
+                y[i] = l.toShort()
+                cb[i] = cl8(128 + ((b - l) * 564) / 1000)
+                cr[i] = cl8(128 + ((r - l) * 713) / 1000)
+                i++
+            }
+        }
+    }
+
+    private fun analyze(y: ShortArray, w: Int, h: Int): Measure {
+        val n = w * h
+        val hist = IntArray(256)
+        var sum = 0.0
+        var sum2 = 0.0
+        var low = 0L
+        var high = 0L
+        var i = 0
+        while (i < n) {
+            val v = y[i].toInt()
+            hist[v]++
+            sum += v
+            sum2 += v.toDouble() * v
+            if (v < 3) low++
+            if (v > 252) high++
+            i++
+        }
+        val m = Measure()
+        m.mean = sum / n
+        val var0 = sum2 / n - m.mean * m.mean
+        m.sd = if (var0 > 0.0) sqrt(var0) else 0.0
+        var acc = 0L
+        var p1set = false
+        var p50set = false
+        var v = 0
+        while (v < 256) {
+            acc += hist[v]
+            if (!p1set && acc >= n * 0.01) {
+                m.p1 = v
+                p1set = true
+            }
+            if (!p50set && acc >= n * 0.5) {
+                m.p50 = v
+                p50set = true
+            }
+            if (acc >= n * 0.99) {
+                m.p99 = v
+                break
+            }
+            v++
+        }
+        m.dark = low.toDouble() / n
+        m.bright = high.toDouble() / n
+
+        // noise: how far a pixel sits from its four neighbours, only where nothing is going on
+        var nsum = 0.0
+        var ncnt = 0L
+        var gsum = 0.0
+        var gcnt = 0L
+        var row = 1
+        while (row < h - 1) {
+            val base = row * w
+            var x = 1
+            while (x < w - 1) {
+                val i2 = base + x
+                val c = y[i2].toInt()
+                val gx = abs(y[i2 + 1].toInt() - y[i2 - 1].toInt())
+                val gy = abs(y[i2 + w].toInt() - y[i2 - w].toInt())
+                gsum += (gx + gy).toDouble()
+                gcnt++
+                if (gx + gy < 10) {
+                    val avg = (y[i2 - 1].toInt() + y[i2 + 1].toInt() +
+                        y[i2 - w].toInt() + y[i2 + w].toInt()) / 4.0
+                    nsum += abs(c - avg)
+                    ncnt++
+                }
+                x += 2
+            }
+            row += 2
+        }
+        m.noise = if (ncnt > 50) nsum / ncnt * 1.4 else 0.0
+        m.sharp = if (gcnt > 0) gsum / gcnt else 0.0
+        return m
+    }
+
+    private fun findFaces(pix: IntArray, w: Int, h: Int): Protect {
+        val tw = 480
+        if (w < 200 || h < 200) return Protect(FloatArray(0), 0)
+        var fw = (w * (tw.toFloat() / w)).toInt()
+        var fh = (h * (tw.toFloat() / w)).toInt()
+        if (fw > w) fw = w
+        if (fh > h) fh = h
+        if (fw < 64 || fh < 64) return Protect(FloatArray(0), 0)
+        if (fw % 2 != 0) fw -= 1
+        if (fh % 2 != 0) fh -= 1
+        val sx = w.toFloat() / fw
+        val sy = h.toFloat() / fh
+        val small = IntArray(fw * fh)
+        for (yy in 0 until fh) {
+            val srcRow = (yy * sy).toInt() * w
+            val dstRow = yy * fw
+            for (xx in 0 until fw) {
+                small[dstRow + xx] = pix[srcRow + (xx * sx).toInt()]
+            }
+        }
+        var bmp: Bitmap? = null
+        var r565: Bitmap? = null
+        try {
+            bmp = Bitmap.createBitmap(fw, fh, Bitmap.Config.ARGB_8888)
+            bmp.setPixels(small, 0, fw, 0, 0, fw, fh)
+            r565 = bmp.copy(Bitmap.Config.RGB_565, false)
+        } catch (e: Throwable) {
+            r565 = null
+        } finally {
+            bmp?.recycle()
+        }
+        val face565 = r565 ?: return Protect(FloatArray(0), 0)
+        val found = try {
+            val det = FaceDetector(fw, fh, 6)
+            val faces = arrayOfNulls<FaceDetector.Face>(6)
+            val c = det.findFaces(face565, faces)
+            if (c <= 0) 0 else {
+                val out = FloatArray(c * 4)
+                val mid = android.graphics.PointF()
+                var k = 0
+                var i = 0
+                while (i < c) {
+                    val f = faces[i]
+                    if (f != null) {
+                        f.getMidPoint(mid)
+                        val e = f.eyesDistance()
+                        if (e > 0f) {
+                            out[k * 4] = mid.x * sx
+                            out[k * 4 + 1] = mid.y * sy
+                            out[k * 4 + 2] = e * 1.25f * sx
+                            out[k * 4 + 3] = e * 1.75f * sy
+                            k++
+                        }
+                    }
+                    i++
+                }
+                if (k == 0) 0 else {
+                    face565.recycle()
+                    return Protect(out.copyOf(k * 4), k)
+                }
+            }
+        } catch (e: Throwable) {
+            0
+        }
+        try { face565.recycle() } catch (e: Throwable) {}
+        return Protect(FloatArray(0), 0)
+    }
+
+    // ------------------------------------------------------- 2 + 3. denoise, artifacts
+
+    private fun denoiseChroma(cb: ByteArray, cr: ByteArray, w: Int, h: Int) {
+        val sig = 9f
+        val lut = FloatArray(256) { exp(-it / sig).toFloat() }
+        val n = w * h
+        val cbT = ByteArray(n)
+        val crT = ByteArray(n)
+
+        Par.rows(h) { row ->
+            val base = row * w
+            for (x in 0 until w) {
+                val i = base + x
+                val baseC = cb[i].toInt()
+                val baseR = cr[i].toInt()
+                var wsum = 0f
+                var acb = 0f
+                var acr = 0f
+                var k = -2
+                while (k <= 2) {
+                    val xx = x + k
+                    if (xx >= 0 && xx < w) {
+                        val j = i + k
+                        val sw = SPAT[abs(k)] * lut[abs(cb[j].toInt() - baseC)] * lut[abs(cr[j].toInt() - baseR)]
+                        wsum += sw
+                        acb += sw * cb[j].toInt()
+                        acr += sw * cr[j].toInt()
+                    }
+                    k++
+                }
+                cbT[i] = if (wsum > 0f) cl8f(acb / wsum) else cb[i]
+                crT[i] = if (wsum > 0f) cl8f(acr / wsum) else cr[i]
+            }
+        }
+
+        Par.rows(h) { row ->
+            val base = row * w
+            for (x in 0 until w) {
+                val i = base + x
+                val baseC = cbT[i].toInt()
+                val baseR = crT[i].toInt()
+                var wsum = 0f
+                var acb = 0f
+                var acr = 0f
+                var k = -2
+                while (k <= 2) {
+                    val yy = row + k
+                    if (yy >= 0 && yy < h) {
+                        val j = i + k * w
+                        val sw = SPAT[abs(k)] * lut[abs(cbT[j].toInt() - baseC)] * lut[abs(crT[j].toInt() - baseR)]
+                        wsum += sw
+                        acb += sw * cbT[j].toInt()
+                        acr += sw * crT[j].toInt()
+                    }
+                    k++
+                }
+                cb[i] = if (wsum > 0f) cl8f(acb / wsum) else cbT[i]
+                cr[i] = if (wsum > 0f) cl8f(acr / wsum) else crT[i]
+            }
+        }
+    }
+
+    private fun denoiseLuma(
+        y: ShortArray,
+        w: Int,
+        h: Int,
+        noise: Double,
+        prot: Protect,
+        cb: ByteArray,
+        cr: ByteArray
+    ) {
+        val sig = max(5f, (noise * 2.0).toFloat())
+        val lut = FloatArray(256) { exp(-it / sig).toFloat() }
+        val thr = max(6.0, noise * 2.6)
+        val thr2 = thr * thr
+        val out = ShortArray(w * h)
+
+        Par.rows(h) { row ->
+            val base = row * w
+            for (x in 0 until w) {
+                val i = base + x
+                val c = y[i].toInt()
+                if (x < 1 || x >= w - 1 || row < 1 || row >= h - 1) {
+                    out[i] = c.toShort()
+                    continue
+                }
+                var s = 0
+                var s2 = 0
+                var dy = -1
+                while (dy <= 1) {
+                    val b2 = i + dy * w
+                    var dx = -1
+                    while (dx <= 1) {
+                        val v = y[b2 + dx].toInt()
+                        s += v
+                        s2 += v * v
+                        dx++
+                    }
+                    dy++
+                }
+                val mean = s / 9.0
+                val varr = s2 / 9.0 - mean * mean
+                val p = prot.at(x, row, cb[i].toInt(), cr[i].toInt(), c)
+                if (varr >= thr2 * (1.0 + 3.0 * p)) {
+                    out[i] = c.toShort()
+                    continue
+                }
+                var wsum = 0f
+                var acc = 0f
+                dy = -1
+                while (dy <= 1) {
+                    val b2 = i + dy * w
+                    var dx = -1
+                    while (dx <= 1) {
+                        val v = y[b2 + dx].toInt()
+                        val sw = lut[abs(v - c)]
+                        wsum += sw
+                        acc += sw * v
+                        dx++
+                    }
+                    dy++
+                }
+                out[i] = (if (wsum > 0f) (acc / wsum).roundToInt() else c).toShort()
+            }
+        }
+        System.arraycopy(out, 0, y, 0, y.size)
+    }
+
+    /** JPEG leaves a faint 8-pixel grid; a light blend across those seams takes it out. */
+    private fun deblock(y: ShortArray, w: Int, h: Int) {
+        Par.rows(h) { row ->
+            val base = row * w
+            for (x in 1 until w - 1) {
+                val i = base + x
+                val c = y[i].toInt()
+                if (x % 8 == 0) {
+                    val a = y[i - 1].toInt()
+                    val b = y[i + 1].toInt()
+                    if (abs(a - b) < 26) y[i] = ((a + b + c * 2) / 4).toShort()
+                } else if (row % 8 == 0 && row > 0 && row < h - 1) {
+                    val a = y[i - w].toInt()
+                    val b = y[i + w].toInt()
+                    if (abs(a - b) < 26) y[i] = ((a + b + c * 2) / 4).toShort()
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 4. exposure, tone
+
+    private fun toneCurve(m: Measure): IntArray {
+        val bp = min(m.p1, 26)
+        val wp = max(m.p99, 230)
+        val span = max(1, wp - bp).toDouble()
+        val gain = (0.46 / max(0.10, m.mean / 255.0)).coerceIn(0.90, 1.5)
+        val lift = (0.52 - m.mean / 255.0).coerceIn(-0.08, 0.18)
+        val s = (0.16 + max(0.0, 44.0 - m.sd) / 220.0).coerceIn(0.10, 0.32)
+        val lut = IntArray(256)
+        for (v in 0..255) {
+            var t = ((v - bp) / span).coerceIn(0.0, 1.0)
+            t *= gain
+            val sh = max(0.0, 1.0 - t)
+            t += lift * sh * sh * sh
+            if (t > 0.80) t = 0.80 + (t - 0.80) / (1.0 + (t - 0.80) * 1.6)
+            t += s * (t - 0.5) * (1.0 - abs(2.0 * t - 1.0))
+            lut[v] = (t * 255.0).roundToInt().coerceIn(0, 255)
+        }
+        return lut
+    }
+
+    private fun applyLut(y: ShortArray, w: Int, h: Int, lut: IntArray) {
+        Par.rows(h) { row ->
+            val base = row * w
+            var i = base
+            val end = base + w
+            while (i < end) {
+                y[i] = lut[y[i].toInt()].toShort()
+                i++
+            }
+        }
+    }
+
+    // ------------------------------------------------- 5 + 6. white balance, colour
+
+    private fun whiteBalance(cb: ByteArray, cr: ByteArray, y: ShortArray, w: Int, h: Int) {
+        val n = w * h
+        var sb = 0.0
+        var sr = 0.0
+        var cnt = 0L
+        var i = 0
+        while (i < n) {
+            val v = y[i].toInt()
+            if (v in 40..225) {
+                sb += cb[i].toInt()
+                sr += cr[i].toInt()
+                cnt++
+            }
+            i++
+        }
+        if (cnt < 1000) return
+        val gb = (128.0 / max(1.0, sb / cnt)).coerceIn(0.88, 1.14)
+        val gr = (128.0 / max(1.0, sr / cnt)).coerceIn(0.88, 1.14)
+        if (abs(gb - 1.0) < 0.008 && abs(gr - 1.0) < 0.008) return
+        Par.rows(h) { row ->
+            val base = row * w
+            for (x in 0 until w) {
+                val j = base + x
+                cb[j] = cl8f((cb[j].toInt() - 128) * gb + 128)
+                cr[j] = cl8f((cr[j].toInt() - 128) * gr + 128)
+            }
+        }
+    }
+
+    private fun colorGrade(cb: ByteArray, cr: ByteArray, y: ShortArray, w: Int, h: Int, prot: Protect) {
+        Par.rows(h) { row ->
+            val base = row * w
+            for (x in 0 until w) {
+                val j = base + x
+                val b = cb[j].toInt() - 128
+                val r = cr[j].toInt() - 128
+                val sat = sqrt((b * b + r * r).toDouble()).toFloat()
+                if (sat < 2.5f) continue
+                val p = prot.at(x, row, cb[j].toInt(), cr[j].toInt(), y[j].toInt())
+                var boost = 1f + 0.22f * (1f - min(1f, sat / 60f))
+                boost *= 1f - 0.35f * p
+                cb[j] = cl8f(128 + b * boost)
+                cr[j] = cl8f(128 + r * boost)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- 7. detail, faces
+
+    private fun sharpen(
+        y: ShortArray,
+        w: Int,
+        h: Int,
+        prot: Protect,
+        cb: ByteArray,
+        cr: ByteArray,
+        amount: Float
+    ) {
+        val hw = (w + 1) / 2
+        val hh = (h + 1) / 2
+        val small = ShortArray(hw * hh)
+        Par.rows(hh) { row ->
+            val sbase = row * 2 * w
+            val dbase = row * hw
+            for (x in 0 until hw) {
+                small[dbase + x] = y[sbase + min(w - 1, x * 2)]
+            }
+        }
+        val tmp = ShortArray(hw * hh)
+        var pass = 0
+        while (pass < 2) {
+            boxH(small, tmp, hw, hh, 1)
+            boxV(tmp, small, hw, hh, 1)
+            pass++
+        }
+
+        val thr = 10f
+        Par.rows(h) { row ->
+            val base = row * w
+            for (x in 0 until w) {
+                val i = base + x
+                val o = y[i].toInt()
+                val blur = sampleBilinear(small, hw, hh, x / 2f, row / 2f)
+                val d = o - blur
+                val p = prot.at(x, row, cb[i].toInt(), cr[i].toInt(), o)
+                val a = amount * (1f - 0.82f * p)
+                if (a <= 0.01f) continue
+                val mag = abs(d)
+                val g = if (mag <= thr) mag else thr + (mag - thr) * 0.30f
+                val nd = if (d < 0f) -g else g
+                var v = o + a * nd
+                if (v < 0f) v = 0f
+                if (v > 255f) v = 255f
+                y[i] = v.roundToInt().toShort()
+            }
+        }
+    }
+
+    private fun boxH(src: ShortArray, dst: ShortArray, w: Int, h: Int, r: Int) {
+        Par.rows(h) { row ->
+            val base = row * w
+            for (x in 0 until w) {
+                var s = 0
+                var c = 0
+                var k = -r
+                while (k <= r) {
+                    val xx = x + k
+                    if (xx >= 0 && xx < w) {
+                        s += src[base + xx].toInt()
+                        c++
+                    }
+                    k++
+                }
+                dst[base + x] = (s / c).toShort()
+            }
+        }
+    }
+
+    private fun boxV(src: ShortArray, dst: ShortArray, w: Int, h: Int, r: Int) {
+        Par.rows(h) { row ->
+            val base = row * w
+            for (x in 0 until w) {
+                var s = 0
+                var c = 0
+                var k = -r
+                while (k <= r) {
+                    val yy = row + k
+                    if (yy >= 0 && yy < h) {
+                        s += src[yy * w + x].toInt()
+                        c++
+                    }
+                    k++
+                }
+                dst[base + x] = (s / c).toShort()
+            }
+        }
+    }
+
+    private fun sampleBilinear(a: ShortArray, w: Int, h: Int, fx: Float, fy: Float): Float {
+        val x0 = fx.toInt().coerceIn(0, w - 1)
+        val y0 = fy.toInt().coerceIn(0, h - 1)
+        val x1 = min(w - 1, x0 + 1)
+        val y1 = min(h - 1, y0 + 1)
+        val tx = fx - x0
+        val ty = fy - y0
+        val v00 = a[y0 * w + x0].toFloat()
+        val v10 = a[y0 * w + x1].toFloat()
+        val v01 = a[y1 * w + x0].toFloat()
+        val v11 = a[y1 * w + x1].toFloat()
+        val top = v00 + (v10 - v00) * tx
+        val bot = v01 + (v11 - v01) * tx
+        return top + (bot - top) * ty
+    }
+
+    // -------------------------------------------------------------- 8. upscaling
+
+    private fun crv(p0: Float, p1: Float, p2: Float, p3: Float, t: Float): Float {
+        val a = -0.5f * p0 + 1.5f * p1 - 1.5f * p2 + 0.5f * p3
+        val b = p0 - 2.5f * p1 + 2f * p2 - 0.5f * p3
+        val c = -0.5f * p0 + 0.5f * p2
+        return ((a * t + b) * t + c) * t + p1
+    }
+
+    private fun chan(p: Int, shift: Int): Float = ((p ushr shift) and 0xFF).toFloat()
+
+    private fun catmullPix(p0: Int, p1: Int, p2: Int, p3: Int, t: Float): Int {
+        val r = crv(chan(p0, 16), chan(p1, 16), chan(p2, 16), chan(p3, 16), t)
+        val g = crv(chan(p0, 8), chan(p1, 8), chan(p2, 8), chan(p3, 8), t)
+        val b = crv(chan(p0, 0), chan(p1, 0), chan(p2, 0), chan(p3, 0), t)
+        return (0xFF shl 24) or
+            (r.roundToInt().coerceIn(0, 255) shl 16) or
+            (g.roundToInt().coerceIn(0, 255) shl 8) or
+            b.roundToInt().coerceIn(0, 255)
+    }
+
+    private fun resize(src: IntArray, sw: Int, sh: Int, dw: Int, dh: Int): IntArray {
+        val tmp = IntArray(dw * sh)
+        Par.rows(sh) { row ->
+            val sbase = row * sw
+            val dbase = row * dw
+            for (x in 0 until dw) {
+                val sx = (x + 0.5f) * sw / dw - 0.5f
+                val x0 = sx.toInt()
+                val t = sx - x0
+                val p0 = src[sbase + (x0 - 1).coerceIn(0, sw - 1)]
+                val p1 = src[sbase + x0.coerceIn(0, sw - 1)]
+                val p2 = src[sbase + (x0 + 1).coerceIn(0, sw - 1)]
+                val p3 = src[sbase + (x0 + 2).coerceIn(0, sw - 1)]
+                tmp[dbase + x] = catmullPix(p0, p1, p2, p3, t)
+            }
+        }
+        val out = IntArray(dw * dh)
+        Par.rows(dh) { row ->
+            val sy = (row + 0.5f) * sh / dh - 0.5f
+            val y0 = sy.toInt()
+            val t = sy - y0
+            val r0 = (y0 - 1).coerceIn(0, sh - 1) * dw
+            val r1 = y0.coerceIn(0, sh - 1) * dw
+            val r2 = (y0 + 1).coerceIn(0, sh - 1) * dw
+            val r3 = (y0 + 2).coerceIn(0, sh - 1) * dw
+            val dbase = row * dw
+            for (x in 0 until dw) {
+                out[dbase + x] = catmullPix(tmp[r0 + x], tmp[r1 + x], tmp[r2 + x], tmp[r3 + x], t)
+            }
+        }
+        return out
+    }
+
+    // ---------------------------------------------------------------- 9. merge, check
+
+    private fun merge(pix: IntArray, y: ShortArray, cb: ByteArray, cr: ByteArray, w: Int, h: Int) {
+        Par.rows(h) { row ->
+            val base = row * w
+            var i = base
+            val end = base + w
+            while (i < end) {
+                val l = y[i].toInt()
+                val cbv = cb[i].toInt() - 128
+                val crv = cr[i].toInt() - 128
+                val r = l + ((1436 * crv) shr 10)
+                val g = l - ((352 * cbv + 731 * crv) shr 10)
+                val b = l + ((1815 * cbv) shr 10)
+                pix[i] = (0xFF shl 24) or
+                    (r.coerceIn(0, 255) shl 16) or
+                    (g.coerceIn(0, 255) shl 8) or
+                    b.coerceIn(0, 255)
+                i++
+            }
+        }
+    }
+
+    private fun finalCheck(pix: IntArray, w: Int, h: Int) {
+        val n = w * h
+        var s = 0.0
+        var i = 0
+        while (i < n) {
+            val c = pix[i]
+            s += chan(c, 16) * 0.299 + chan(c, 8) * 0.587 + chan(c, 0) * 0.114
+            i++
+        }
+        val mean = s / n
+        if (mean in 72.0..162.0) return
+        val target = if (mean > 162.0) 152.0 else 88.0
+        val k = (target / mean).coerceIn(0.86, 1.16)
+        val lut = IntArray(256) { (it * k).roundToInt().coerceIn(0, 255) }
+        Par.rows(h) { row ->
+            val base = row * w
+            var j = base
+            val end = base + w
+            while (j < end) {
+                val c = pix[j]
+                pix[j] = (0xFF shl 24) or
+                    (lut[(c ushr 16) and 0xFF] shl 16) or
+                    (lut[(c ushr 8) and 0xFF] shl 8) or
+                    lut[c and 0xFF]
+                j++
+            }
+        }
+    }
+}
