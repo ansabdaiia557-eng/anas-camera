@@ -24,17 +24,17 @@ UA = {'User-Agent': 'anas-camera-regression/1.0'}
 
 # name, class, source ('commons:<File:...>' or 'generated:document')
 MANIFEST = [
-    ('dark_indoor',   'dark indoor, phone, night',   'local:/tmp/pv/dk_real.jpg'),
-    ('dark_synth',    'dark indoor, 16% luma',       'local:/tmp/pv/dk_syn.jpg'),
-    ('bright_day',    'bright daylight street',      'local:/tmp/pv/p101.jpg'),
-    ('portrait',      'portrait, skin and eyes',     'commons:File:Keef Trouble 01.jpg'),
+    ('dark_indoor',   'dark indoor, phone, night',   'local:regress-set/dark_indoor.jpg'),
+    ('dark_synth',    'dark indoor, 16% luma',       'local:regress-set/dark_synth.jpg'),
+    ('bright_day',    'bright daylight street',      'local:regress-set/bright_day.jpg'),
+    ('portrait',      'portrait, skin and eyes',     'local:regress-set/portrait.jpg'),
     ('document',      'document / book page',        'generated:document'),
-    ('low_contrast',  'low contrast, fog',           'commons:File:20190617 Nebbia (1).jpg'),
+    ('low_contrast',  'low contrast, fog',           'local:regress-set/low_contrast.jpg'),
     ('compressed',    'very low quality jpeg',       'generated:compressed'),
-    ('plants',        'plants and foliage',          'local:/tmp/pv/set/plants.jpg'),
-    ('sky',           'sky and clouds',              'local:/tmp/pv/set/sky.jpg'),
-    ('buildings',     'buildings and facade',        'local:/tmp/pv/set/buildings.jpg'),
-    ('vehicles',      'vehicles and street',         'local:/tmp/pv/set/vehicles.jpg'),
+    ('plants',        'plants and foliage',          'local:regress-set/plants.jpg'),
+    ('sky',           'sky and clouds',              'local:regress-set/sky.jpg'),
+    ('buildings',     'buildings and facade',        'local:regress-set/buildings.jpg'),
+    ('vehicles',      'vehicles and street',         'local:regress-set/vehicles.jpg'),
 ]
 
 
@@ -44,7 +44,10 @@ def fetch(name, src):
     if os.path.exists(out):
         return out
     if src.startswith('local:'):
-        Image.open(src[6:]).convert('RGB').save(out, quality=94)
+        p = src[6:]
+        if not os.path.isabs(p):
+            p = os.path.join(HERE, '..', p)
+        Image.open(p).convert('RGB').save(out, quality=94)
         return out
     if src.startswith('commons:'):
         t = src[8:].replace('File:', '')
