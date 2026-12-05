@@ -558,9 +558,9 @@ object Enhance {
             i++
         }
         if (cnt < 1000) return
-        val gb = (128.0 / max(1.0, sb / cnt)).coerceIn(0.88, 1.14)
-        val gr = (128.0 / max(1.0, sr / cnt)).coerceIn(0.88, 1.14)
-        if (abs(gb - 1.0) < 0.008 && abs(gr - 1.0) < 0.008) return
+        val gb = (128.0 / max(1.0, sb / cnt)).coerceIn(0.88, 1.14).toFloat()
+        val gr = (128.0 / max(1.0, sr / cnt)).coerceIn(0.88, 1.14).toFloat()
+        if (abs(gb - 1f) < 0.008f && abs(gr - 1f) < 0.008f) return
         Par.rows(h) { row ->
             val base = row * w
             for (x in 0 until w) {
