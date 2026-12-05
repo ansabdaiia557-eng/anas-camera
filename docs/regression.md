@@ -68,3 +68,19 @@ large a tone change as the scene needs.
 Re-measured on the set after the change, every class still passes; the dark frames now take
 the larger lift they were being denied (his dark shot 69.8 to 76.3 on the same frame,
 the 16% frame 57.5 to 58.5, the portrait +1, the page unchanged).
+
+## Tried and rejected: local contrast for flat walls
+
+His room came back with flat walls. Two attempts, both measured, both rejected:
+
+1. Boosting detail across low-contrast frames (a stronger unsharp where the frame's
+   spread is low). Grain went up everywhere - the page 0.77 to 1.02, the portrait 1.10 to
+   1.23 - and the wall gained grain, not texture.
+2. CLAHE on the luma, eight tiles, clip 2.0, blended at 0.6. Local contrast rose 40-100%
+   on every frame and the noise figure rose 60-85% with it, including the fog (3.46 to
+   6.39). On a wall that is mostly grain, equalising the histogram amplifies the grain.
+
+The conclusion is not "local contrast is bad", it is that it cannot run on the raw luma.
+It needs a base/detail split over an already-denoised luma (bilateral or guided), with the
+strength tied to the measured noise of that region. That is the next piece of work, and it
+gets tested against the room frame once the original arrives.

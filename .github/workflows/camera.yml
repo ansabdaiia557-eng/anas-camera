@@ -2,6 +2,14 @@ name: Camera APK
 on:
   push:
     branches: [main]
+    # only a change that can alter the APK cuts a release; notes, the regression harness
+    # and its photographs do not
+    paths:
+      - 'app/**'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle.properties'
+      - '.github/workflows/camera.yml'
   workflow_dispatch:
 permissions:
   contents: write
