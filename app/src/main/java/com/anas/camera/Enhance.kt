@@ -509,19 +509,23 @@ object Enhance {
     // ------------------------------------------------------------ 4. exposure, tone
 
     private fun toneCurve(m: Measure): IntArray {
-        val bp = min(m.p1, 26)
-        val wp = max(m.p99, 230)
+        // never darken a photo that is already exposed: the gain only ever lifts, and a
+        // photo sitting at a good mid-grey comes back within a couple of points of where
+        // it started. What it does fix is a blown sky and a dead shadow.
+        val bp = min(m.p1, 8)
+        val wp = max(m.p99, 240)
         val span = max(1, wp - bp).toDouble()
-        val gain = (0.46 / max(0.10, m.mean / 255.0)).coerceIn(0.90, 1.5)
-        val lift = (0.52 - m.mean / 255.0).coerceIn(-0.08, 0.18)
-        val s = (0.16 + max(0.0, 44.0 - m.sd) / 220.0).coerceIn(0.10, 0.32)
+        val raw = 0.50 / max(0.12, m.mean / 255.0)
+        val gain = 1.0 + (raw.coerceIn(1.0, 1.35) - 1.0) * 0.9
+        val lift = (0.46 - m.mean / 255.0).coerceIn(0.0, 0.11)
+        val s = (0.10 + max(0.0, 40.0 - m.sd) / 260.0).coerceIn(0.08, 0.20)
         val lut = IntArray(256)
         for (v in 0..255) {
             var t = ((v - bp) / span).coerceIn(0.0, 1.0)
             t *= gain
             val sh = max(0.0, 1.0 - t)
             t += lift * sh * sh * sh
-            if (t > 0.80) t = 0.80 + (t - 0.80) / (1.0 + (t - 0.80) * 1.6)
+            if (t > 0.86) t = 0.86 + (t - 0.86) / (1.0 + (t - 0.86) * 2.5)
             t += s * (t - 0.5) * (1.0 - abs(2.0 * t - 1.0))
             lut[v] = (t * 255.0).roundToInt().coerceIn(0, 255)
         }
@@ -558,8 +562,13 @@ object Enhance {
             i++
         }
         if (cnt < 1000) return
-        val gb = (128.0 / max(1.0, sb / cnt)).coerceIn(0.88, 1.14).toFloat()
-        val gr = (128.0 / max(1.0, sr / cnt)).coerceIn(0.88, 1.14).toFloat()
+        val mb = sb / cnt
+        val mr = sr / cnt
+        // a scene that is honestly neutral is left alone; a real cast gets a small,
+        // partial correction rather than a full one, which is what turns grass magenta
+        if (abs(mb - 128.0) < 3.0 && abs(mr - 128.0) < 3.0) return
+        val gb = (1.0 + ((128.0 / max(1.0, mb)).coerceIn(0.95, 1.07) - 1.0) * 0.6).toFloat()
+        val gr = (1.0 + ((128.0 / max(1.0, mr)).coerceIn(0.95, 1.07) - 1.0) * 0.6).toFloat()
         if (abs(gb - 1f) < 0.008f && abs(gr - 1f) < 0.008f) return
         Par.rows(h) { row ->
             val base = row * w
@@ -581,10 +590,13 @@ object Enhance {
                 val sat = sqrt((b * b + r * r).toDouble()).toFloat()
                 if (sat < 2.5f) continue
                 val p = prot.at(x, row, cb[j].toInt(), cr[j].toInt(), y[j].toInt())
-                var boost = 1f + 0.22f * (1f - min(1f, sat / 60f))
+                var boost = 1f + 0.15f * (1f - min(1f, sat / 60f))
                 boost *= 1f - 0.35f * p
-                cb[j] = cl8f(128 + b * boost)
-                cr[j] = cl8f(128 + r * boost)
+                // shade goes blue-cyan on a phone; lifting it without pulling the colour
+                // back to neutral is what makes a fixed shadow look like a filter
+                val keep = 0.45f + 0.55f * min(1f, y[j].toInt() / 120f)
+                cb[j] = cl8f(128 + b * boost * keep)
+                cr[j] = cl8f(128 + r * boost * keep)
             }
         }
     }
