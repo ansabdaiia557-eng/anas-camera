@@ -89,6 +89,14 @@ object SuperRes {
     /** The biggest result the phone is asked to hold: 8 MP of bitmap plus the pipeline's arrays. */
     private const val MAX_OUT = 8_000_000L
 
+    /**
+     * The smallest working frame worth running. Below this the network is guessing from so few
+     * pixels that what it hands back is blocky edges rather than detail, and adding that to the
+     * photo invents structure that was never there. Measured on his wall: at a working frame of
+     * 0.003 MP the frame edge came back as visible steps.
+     */
+    private const val MIN_WORK = 100_000L
+
     class Out(
         /** The network's own output, at its own scale. Never scaled back to the source size. */
         val bmp: Bitmap,
@@ -161,6 +169,10 @@ object SuperRes {
             return null
         }
         val maxPixels = maxTiles.toLong() * TILE * TILE
+        if (maxPixels < MIN_WORK) {
+            lastReason = "الوقت مش كافي للموديل على الصورة دي (" + calMs + " مللي للبلاطة)"
+            return null
+        }
         val srcPixels = src.width.toLong() * src.height
         val scale = sqrt(minOf(1.0, maxPixels.toDouble() / srcPixels.toDouble()))
         var pw = (src.width * scale).toInt().coerceAtLeast(48)
