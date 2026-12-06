@@ -231,7 +231,7 @@ object Enhance {
         if (plan != null && gain < rawGain - 0.01f) {
             det.add("سقف التفتيح: ×" + (Math.round(gain * 100) / 100.0) + " بدل ×" + (Math.round(rawGain * 100) / 100.0))
         }
-        denoiseChroma(cb, cr, w, h)
+        denoiseChroma(cb, cr, w, h, m0.noise.toFloat())
         denoiseLuma(y, w, h, m0.noise, prot, cb, cr, gain, m0.sd)
         deblock(y, w, h)
         det.add("تشويش: نزل بالعتبة " + Math.round(max(6.0, m0.noise * gain * 2.6)) + " مع مراعاة التفتيح")
@@ -620,8 +620,9 @@ object Enhance {
 
     // ------------------------------------------------------- 2 + 3. denoise, artifacts
 
-    private fun denoiseChroma(cb: ShortArray, cr: ShortArray, w: Int, h: Int) {
-        val sig = 9f
+    private fun denoiseChroma(cb: ShortArray, cr: ShortArray, w: Int, h: Int, noise: Float) {
+        // a noisy frame carries colour speckle: smooth it harder, and leave a clean frame alone
+        val sig = 9f * (1f + 0.55f * max(0f, noise - 5f) / 10f)
         val lut = FloatArray(256) { exp(-it / sig).toFloat() }
         val n = w * h
         val cbT = ShortArray(n)
@@ -861,17 +862,18 @@ object Enhance {
     }
 
     /** A sky that is nearly white has no cloud left in it; pull the top end back down. */
+    /**
+     * Only genuine clipping is compressed. The earlier version started at 190 for anything
+     * bright and low in colour, which caught a white petal, a cheek in flash and a pale wall
+     * and squashed them into a flat band. A pixel that is not clipped has nothing to recover.
+     */
     private fun skyRolloff(y: ShortArray, cb: ShortArray, cr: ShortArray, w: Int, h: Int) {
         Par.rows(h) { row ->
-            val rowFrac = row.toFloat() / h
-            if (rowFrac >= 0.62f) return@rows
             val base = row * w
             for (x in 0 until w) {
                 val i = base + x
                 val yv = y[i].toInt()
-                if (yv > 190 && cb[i].toInt() > 124 && cr[i].toInt() < 134) {
-                    y[i] = (yv - 0.35f * (yv - 190)).roundToInt().toShort()
-                }
+                if (yv >= 250) y[i] = (250f + (yv - 250f) * 0.5f).roundToInt().toShort()
             }
         }
     }
@@ -1199,17 +1201,25 @@ object Enhance {
         }
         if (hi <= 250) return
         val k = (250.0 / hi).coerceIn(0.75, 1.0)
-        val lut = IntArray(256) { (it * k).roundToInt().coerceIn(0, 255) }
+        // Compress only the pixels that are actually clipped. The old version multiplied the
+        // whole frame by k, which greyed and darkened every bright photo by up to 12 levels.
+        val kf = k.toFloat()
         Par.rows(h) { row ->
             val base = row * w
             var j = base
             val end = base + w
             while (j < end) {
                 val c = pix[j]
-                pix[j] = (0xFF shl 24) or
-                    (lut[(c ushr 16) and 0xFF] shl 16) or
-                    (lut[(c ushr 8) and 0xFF] shl 8) or
-                    lut[c and 0xFF]
+                val r = (c ushr 16) and 0xFF
+                val g = (c ushr 8) and 0xFF
+                val b = c and 0xFF
+                val lum = r * 0.299f + g * 0.587f + b * 0.114f
+                if (lum >= 250f) {
+                    val nr = (250f + (r - 250f) * kf).roundToInt().coerceIn(0, 255)
+                    val ng = (250f + (g - 250f) * kf).roundToInt().coerceIn(0, 255)
+                    val nb = (250f + (b - 250f) * kf).roundToInt().coerceIn(0, 255)
+                    pix[j] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                }
                 j++
             }
         }

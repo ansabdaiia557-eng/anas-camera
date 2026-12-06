@@ -60,9 +60,12 @@ object Planner {
 
         // The model's own ceiling, but a frame it measured as underexposed while asking for
         // zero lift is contradicting itself: that zero means "unspecified", not "leave it dark".
+        // A zero here means the model did not commit to a number, not "leave the frame dark":
+        // reading it as a ceiling of 1.00x shut the tone lift off on most photos. Only a real
+        // positive ceiling is applied; a frame measured as underexposed keeps the policy's own.
         var ev = a.maxEv
-        if (ev <= 0.0 && a.exposure.equals("under", ignoreCase = true)) ev = 0.6
-        cap = minOf(cap, Math.pow(2.0, ev.coerceIn(0.0, 2.0)).toFloat())
+        if (ev <= 0.05 && a.exposure.equals("under", ignoreCase = true)) ev = 0.6
+        if (ev > 0.05) cap = minOf(cap, Math.pow(2.0, ev.coerceIn(0.0, 2.0)).toFloat())
 
         // Element verdicts: the strictest ceiling wins.
         var sharpen = 1f
