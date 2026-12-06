@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
+import android.util.Log
 import kotlin.math.ceil
 import kotlin.math.sqrt
 
@@ -238,19 +239,28 @@ object SrEngine {
 
     private var loadedId = ""
 
+    /**
+     * Load the chosen network, and load a different one if he switches in the settings.
+     *
+     * A failed load is not remembered as final: the next photo tries again, because the usual
+     * cause is the phone being short of memory at that moment, not a broken file. The reason is
+     * kept in plain words for the card, and the raw code goes to the log.
+     */
     fun ensure(am: AssetManager, model: SuperRes.Model): Boolean {
         if (tried && loadedId == model.id) return loaded
         tried = true
-        loadedId = model.id
         try {
             System.loadLibrary("sr")
             val r = nativeLoad(am, model.param, model.bin, model.inBlob, model.outBlob, model.scale, model.kind)
             loaded = r == 0
-            if (!loaded) why = "load=" + r
+            loadedId = if (loaded) model.id else ""
+            if (!loaded) why = "المحرك مش قادر يحمّل الموديل (" + r + ")"
         } catch (t: Throwable) {
             loaded = false
-            why = t.message ?: "load failed"
+            loadedId = ""
+            why = "المحرك مش قادر يحمّل الموديل (" + (t.message ?: "خطأ") + ")"
         }
+        if (!loaded) Log.w("sr", "load failed for " + model.id + ": " + why)
         return loaded
     }
 

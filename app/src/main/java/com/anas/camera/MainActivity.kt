@@ -28,6 +28,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -451,7 +452,22 @@ class MainActivity : ComponentActivity() {
 
     // ------------------------------------------------------------------- the pipeline
 
+    /**
+     * The worker thread runs the whole pipeline, so anything unexpected here would close the
+     * app. A photo that cannot be processed is a line on the screen and the camera comes back,
+     * never a crash: the original is already saved by then, so nothing is lost either way.
+     */
     private fun process(jpeg: ByteArray, rotation: Int) {
+        try {
+            processPhoto(jpeg, rotation)
+        } catch (oom: OutOfMemoryError) {
+            fail("الذاكرة مش كفاية للصورة دي، جرّب تاني")
+        } catch (t: Throwable) {
+            fail("حصل خطأ في المعالجة، الصورة الأصلية اتحفظت")
+        }
+    }
+
+    private fun processPhoto(jpeg: ByteArray, rotation: Int) {
         val stamp = Store.stamp()
         ui.post { showProgress(2, "تجهيز الصورة") }
 
@@ -529,7 +545,9 @@ class MainActivity : ComponentActivity() {
         val result: EnhanceResult? = try {
             Enhance.run(src, upscale, { pct, label -> ui.post { showProgress(pct, label) } }, mBmp, plan)
         } catch (oom: OutOfMemoryError) {
-            // a 12 MP photo is a lot of memory on a busy phone: drop to half size and go again
+            // a 12 MP photo is a lot of memory on a busy phone: drop to half size and go again.
+            // The model's guide frame goes first, it is the biggest thing still held.
+            if (mBmp != null) try { mBmp.recycle() } catch (e: Throwable) {}
             try { src.recycle() } catch (e: Throwable) {}
             var small = decode(jpeg, 2)
             if (small != null && rotation != 0) small = rotate(small, rotation)
@@ -659,11 +677,14 @@ class MainActivity : ComponentActivity() {
             else "الوقت: لسه ما اتقاسش على جهازك. أول صورة تشتغل بيها هيقيسها ويكتبها هنا."
         })
         // Which network runs. Automatic is the default and it only claims what was measured.
+        // The choice lives in this variable until he taps save, so opening the screen and
+        // saving it again does not quietly put him back on automatic.
+        var chosenId = cfg.modelId
         val modelBtn = Button(this)
         fun labelFor(id: String): String =
             if (id == "auto" || id.isEmpty()) "تلقائي (حسب نوع الصورة)"
             else SuperRes.byId(id)?.label ?: "تلقائي (حسب نوع الصورة)"
-        modelBtn.text = "الموديل: " + labelFor(cfg.modelId)
+        modelBtn.text = "الموديل: " + labelFor(chosenId)
         modelBtn.setOnClickListener {
             val labels = ArrayList<String>()
             labels.add(labelFor("auto"))
@@ -671,8 +692,8 @@ class MainActivity : ComponentActivity() {
             AlertDialog.Builder(this)
                 .setTitle("اختار الموديل")
                 .setItems(labels.toTypedArray()) { _, which ->
-                    val id = if (which == 0) "auto" else SuperRes.MODELS[which - 1].id
-                    Settings.saveModelId(this, id)
+                    chosenId = if (which == 0) "auto" else SuperRes.MODELS[which - 1].id
+                    Settings.saveModelId(this, chosenId)
                     modelBtn.text = "الموديل: " + labels[which]
                 }
                 .show()
@@ -706,9 +727,11 @@ class MainActivity : ComponentActivity() {
             }.start()
         }
         box.addView(benchBtn)
+        val scroll = ScrollView(this)
+        scroll.addView(box)
         AlertDialog.Builder(this)
             .setTitle("المحلل")
-            .setView(box)
+            .setView(scroll)
             .setPositiveButton("حفظ") { _, _ ->
                 Settings.save(
                     this,
@@ -718,7 +741,8 @@ class MainActivity : ComponentActivity() {
                         key.text.toString(),
                         fallback.text.toString(),
                         "v23",
-                        modelSwitch.isChecked
+                        modelSwitch.isChecked,
+                        chosenId
                     )
                 )
                 toast(if (Settings.load(this).usable()) "المحلل متظبط" else "اتحفظ: المحلل مقفول")
