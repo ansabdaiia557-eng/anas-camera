@@ -5,11 +5,13 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.ColorSpace
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -721,6 +723,13 @@ class MainActivity : ComponentActivity() {
             BitmapFactory.Options().apply {
                 inSampleSize = sample
                 inPreferredConfig = Bitmap.Config.ARGB_8888
+                // A phone that shoots wide gamut writes Display P3 numbers. Decoded as if they
+                // were sRGB they come back oversaturated and warm, and saved without a profile
+                // that shift is baked into the file. Asking for sRGB here makes the decoder do
+                // the conversion properly instead of us guessing at it later.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+                }
             }
         )
     } catch (e: Throwable) {
