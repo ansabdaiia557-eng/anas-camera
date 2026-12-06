@@ -13,8 +13,17 @@ import android.content.Context
 object Settings {
     private const val FILE = "anas_camera_settings"
 
-    class Config(val baseUrl: String, val model: String, val key: String) {
+    class Config(
+        val baseUrl: String,
+        val model: String,
+        val key: String,
+        val spaceUrl: String = "",
+        val spaceToken: String = ""
+    ) {
         fun usable(): Boolean = baseUrl.isNotBlank() && model.isNotBlank() && key.isNotBlank()
+
+        /** The Space route is only offered when he has put one in: nothing is sent anywhere by default. */
+        fun spaceUsable(): Boolean = spaceUrl.isNotBlank()
     }
 
     fun load(c: Context): Config {
@@ -22,7 +31,9 @@ object Settings {
         return Config(
             p.getString("baseUrl", "") ?: "",
             p.getString("model", "") ?: "",
-            p.getString("key", "") ?: ""
+            p.getString("key", "") ?: "",
+            p.getString("spaceUrl", "") ?: "",
+            p.getString("spaceToken", "") ?: ""
         )
     }
 
@@ -31,6 +42,8 @@ object Settings {
             .putString("baseUrl", cfg.baseUrl.trim())
             .putString("model", cfg.model.trim())
             .putString("key", cfg.key.trim())
+            .putString("spaceUrl", cfg.spaceUrl.trim())
+            .putString("spaceToken", cfg.spaceToken.trim())
             .apply()
     }
 }

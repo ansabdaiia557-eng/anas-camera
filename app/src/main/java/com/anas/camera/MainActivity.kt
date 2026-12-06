@@ -603,6 +603,18 @@ class MainActivity : ComponentActivity() {
         box.addView(model)
         box.addView(TextView(this).apply { text = "المفتاح" })
         box.addView(key)
+        val space = EditText(this)
+        space.hint = "https://username-space.hf.space"
+        space.setText(cfg.spaceUrl)
+        space.inputType = InputType.TYPE_TEXT_VARIATION_URI
+        val spaceToken = EditText(this)
+        spaceToken.hint = "توكن Hugging Face (اختياري)"
+        spaceToken.setText(cfg.spaceToken)
+        spaceToken.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        box.addView(TextView(this).apply { text = "سيرفر التكبير (Space)" })
+        box.addView(space)
+        box.addView(TextView(this).apply { text = "توكن Hugging Face" })
+        box.addView(spaceToken)
         box.addView(TextView(this).apply {
             text = "لو سيبتها فاضية، التطبيق شغال محلياً زي ما هو. المفتاح بيتحفظ على الجهاز بس."
             textSize = 12f
@@ -611,7 +623,16 @@ class MainActivity : ComponentActivity() {
             .setTitle("المحلل")
             .setView(box)
             .setPositiveButton("حفظ") { _, _ ->
-                Settings.save(this, Settings.Config(url.text.toString(), model.text.toString(), key.text.toString()))
+                Settings.save(
+                    this,
+                    Settings.Config(
+                        url.text.toString(),
+                        model.text.toString(),
+                        key.text.toString(),
+                        space.text.toString(),
+                        spaceToken.text.toString()
+                    )
+                )
                 toast(if (Settings.load(this).usable()) "المحلل متظبط" else "اتحفظ: المحلل مقفول")
             }
             .setNegativeButton("إلغاء", null)
