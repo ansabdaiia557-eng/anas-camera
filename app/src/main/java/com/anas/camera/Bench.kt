@@ -93,7 +93,7 @@ object Bench {
                 lastLabel = label
             }, null, null)
         } catch (t: Throwable) {
-            marks.add("FAILED: " + (t.message ?: "error"), 0)
+            marks.add(("FAILED: " + (t.message ?: "error")) to 0L)
         }
         val total = System.currentTimeMillis() - t0
         marks.add(lastLabel to (System.currentTimeMillis() - last))
