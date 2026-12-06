@@ -133,8 +133,8 @@ class EnhanceResult(
  */
 object Enhance {
 
-    fun run(src: Bitmap, allowUpscale: Boolean, onStage: (Int, String) -> Unit, model: Bitmap? = null): EnhanceResult {
-        val first = pass(src, allowUpscale, onStage, false, model)
+    fun run(src: Bitmap, allowUpscale: Boolean, onStage: (Int, String) -> Unit, model: Bitmap? = null, plan: Plan? = null): EnhanceResult {
+        val first = pass(src, allowUpscale, onStage, false, model, plan)
         if (first.unchanged) {
             // nothing worth writing: hand the original back and say so rather than save a
             // second file that looks the same
@@ -148,7 +148,7 @@ object Enhance {
         // The result moved far enough from the original that it is not a fix any more.
         // Redo it with the colour path switched off: tone and detail only, hue untouched.
         onStage(90, "نسخة أهدى")
-        val safe = pass(src, false, onStage, true, null)
+        val safe = pass(src, false, onStage, true, null, plan)
         if (!safe.suspect) {
             val notes = ArrayList<String>()
             notes.add("النسخة الكاملة بعّدت عن الأصل، فاتعملت نسخة أهدى")
@@ -176,7 +176,8 @@ object Enhance {
         allowUpscale: Boolean,
         onStage: (Int, String) -> Unit,
         conservative: Boolean,
-        model: Bitmap? = null
+        model: Bitmap? = null,
+        plan: Plan? = null
     ): Pass {
         val t0 = System.currentTimeMillis()
         val notes = ArrayList<String>()
@@ -223,7 +224,13 @@ object Enhance {
             "تفتيح الظلال: الوسيط " + m0.p50 + " ← " + lut[m0.p50] +
                 " (×" + (Math.round(midGain * 100) / 100.0) + ")"
         )
-        val gain = if (m0.p50 > 1) lut[m0.p50].toFloat() / m0.p50 else 1f
+        val rawGain = if (m0.p50 > 1) lut[m0.p50].toFloat() / m0.p50 else 1f
+        // Layer 2's cap. The analyst never picks a number: it says what the scene is, and the
+        // policy decides how far a frame like that may be lifted, so a night frame stays night.
+        val gain = if (plan != null) minOf(rawGain, plan.gainCap) else rawGain
+        if (plan != null && gain < rawGain - 0.01f) {
+            det.add("سقف التفتيح: ×" + (Math.round(gain * 100) / 100.0) + " بدل ×" + (Math.round(rawGain * 100) / 100.0))
+        }
         denoiseChroma(cb, cr, w, h)
         denoiseLuma(y, w, h, m0.noise, prot, cb, cr, gain, m0.sd)
         deblock(y, w, h)
@@ -240,8 +247,13 @@ object Enhance {
         skyRolloff(y, cb, cr, w, h)
 
         onStage(50, "توازن الأبيض")
-        whiteBalance(cb, cr, y, w, h)
-        shadowNeutral(cb, cr, y, w, h)
+        if (plan?.skipCast == true) {
+            // a dark frame has nothing neutral to measure, so the cast estimate is skipped
+            det.add("توازن الأبيض اتخطى: مفيش لون محايد في إطار غامق")
+        } else {
+            whiteBalance(cb, cr, y, w, h)
+            shadowNeutral(cb, cr, y, w, h)
+        }
 
         if (!conservative) {
             onStage(58, "ضبط الألوان")
@@ -263,6 +275,10 @@ object Enhance {
         if (!conservative && m0.sd < 45.0) amount += 0.25f
         val blocky = ((m0.block - 1.10) / 0.60).coerceIn(0.0, 1.0)
         amount *= (1.0 - 0.35 * blocky).toFloat()
+        if (plan != null && plan.sharpenMul < 1f) {
+            amount *= plan.sharpenMul
+            det.add("سقف الحدة: ×" + (Math.round(plan.sharpenMul * 100) / 100.0))
+        }
         sharpen(y, w, h, prot, cb, cr, amount, m0.noise)
 
         onStage(80, "دمج الصورة")

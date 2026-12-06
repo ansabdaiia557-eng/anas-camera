@@ -1,6 +1,7 @@
 package com.anas.camera
 
 import android.Manifest
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -15,9 +16,11 @@ import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.text.InputType
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -64,6 +67,13 @@ class MainActivity : ComponentActivity() {
     private var lens = CameraSelector.LENS_FACING_BACK
     private var flash = false
     private var upscale = false
+    // The bundled super-resolution model is off in this build. It was measured against the
+    // classical pipeline on his own room photo and it lost: it softened the frame by 15 to 16
+    // percent and lifted the dark areas by nothing, and mixing it in pulled the classical
+    // result down. The code and the weights stay in the repo (models/) so the measurement is
+    // repeatable and the decision is one line away, but nothing that makes his photos worse
+    // goes on his phone. See docs/regression.md.
+    private val modelEnabled = false
     private var busy = false
 
     private var lastBefore: Bitmap? = null
@@ -175,6 +185,12 @@ class MainActivity : ComponentActivity() {
             capture?.flashMode = if (flash) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF
         }
         top.addView(flashBtn)
+
+        val gear = pill("⚙")
+        gear.setOnClickListener { openSettings() }
+        val lpGear = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
+        lpGear.marginStart = dp(8)
+        top.addView(gear, lpGear)
 
         upscaleBtn = pill("تكبير ×2")
         upscaleBtn.alpha = 0.55f
@@ -430,12 +446,33 @@ class MainActivity : ComponentActivity() {
         }
         if (rotation != 0) src = rotate(src, rotation)
 
+        // Layer 1: the analyst, only when he has put a key in the settings screen. The prompt
+        // libraries drive this and nothing else: it describes the photo, it never picks a
+        // parameter. Without a key this is skipped and the local measurement does the job.
+        var plan = Plan.local()
+        var analystNote = ""
+        val cfg = Settings.load(this)
+        if (cfg.usable()) {
+            try {
+                ui.post { showProgress(3, "المحلل بيقرأ الصورة") }
+                val a = Analyst.run(src, cfg)
+                if (a != null) {
+                    plan = Planner.from(a)
+                    analystNote = plan.note
+                } else {
+                    analystNote = "المحلل مرجعش JSON صالح، المسار المحلي اشتغل"
+                }
+            } catch (t: Throwable) {
+                analystNote = "المحلل فشل: " + (t.message ?: "خطأ")
+            }
+        }
+
         // The model first. It measures one tile on this phone, decides how much of the frame
         // fits the time budget, and comes back at full size as a guide for the pipeline. Any
         // failure here is a line on the card, not a dead photo: the classical path still runs.
         var modelBmp: Bitmap? = null
         var modelNote = ""
-        try {
+        if (modelEnabled) try {
             val out = SuperRes.run(assets, src, 30000L) { pct, label -> ui.post { showProgress(pct, label) } }
             if (out != null) {
                 modelBmp = out.bmp
@@ -449,11 +486,11 @@ class MainActivity : ComponentActivity() {
             modelBmp = null
             modelNote = "النموذج اتخطى: " + (t.message ?: "فشل")
         }
-        val note = modelNote
+        val note = listOf(modelNote, analystNote).filter { it.isNotEmpty() }.joinToString(" · ")
         val mBmp = modelBmp
 
         val result: EnhanceResult? = try {
-            Enhance.run(src, upscale, { pct, label -> ui.post { showProgress(pct, label) } }, mBmp)
+            Enhance.run(src, upscale, { pct, label -> ui.post { showProgress(pct, label) } }, mBmp, plan)
         } catch (oom: OutOfMemoryError) {
             // a 12 MP photo is a lot of memory on a busy phone: drop to half size and go again
             try { src.recycle() } catch (e: Throwable) {}
@@ -537,6 +574,48 @@ class MainActivity : ComponentActivity() {
             openLast()
             if (uri == null) toast("اتحفظت في المعرض؟ لأ، الحفظ فشل") else toast("اتحفظت في الاستوديو")
         }
+    }
+
+    /**
+     * The settings screen the contract asks for: no default provider, three fields he fills
+     * himself. Model names go stale and the free tier's terms in Egypt were never confirmed,
+     * so anything we pre-filled could break his setup without him seeing why.
+     */
+    private fun openSettings() {
+        val cfg = Settings.load(this)
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(20), dp(10), dp(20), dp(0))
+        val url = EditText(this)
+        url.hint = "https://api.provider.com/v1"
+        url.setText(cfg.baseUrl)
+        url.inputType = InputType.TYPE_TEXT_VARIATION_URI
+        val model = EditText(this)
+        model.hint = "اسم الموديل"
+        model.setText(cfg.model)
+        val key = EditText(this)
+        key.hint = "المفتاح"
+        key.setText(cfg.key)
+        key.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        box.addView(TextView(this).apply { text = "عنوان الـ API (OpenAI-compatible)" })
+        box.addView(url)
+        box.addView(TextView(this).apply { text = "الموديل" })
+        box.addView(model)
+        box.addView(TextView(this).apply { text = "المفتاح" })
+        box.addView(key)
+        box.addView(TextView(this).apply {
+            text = "لو سيبتها فاضية، التطبيق شغال محلياً زي ما هو. المفتاح بيتحفظ على الجهاز بس."
+            textSize = 12f
+        })
+        AlertDialog.Builder(this)
+            .setTitle("المحلل")
+            .setView(box)
+            .setPositiveButton("حفظ") { _, _ ->
+                Settings.save(this, Settings.Config(url.text.toString(), model.text.toString(), key.text.toString()))
+                toast(if (Settings.load(this).usable()) "المحلل متظبط" else "اتحفظ: المحلل مقفول")
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
     }
 
     private fun fail(msg: String) {
