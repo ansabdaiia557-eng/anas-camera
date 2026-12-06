@@ -25,6 +25,14 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.7
+      - name: Fetch ncnn
+        run: |
+          set -e
+          curl -sSL -o /tmp/ncnn.zip https://github.com/Tencent/ncnn/releases/download/20261020/ncnn-20261020-android.zip
+          unzip -q /tmp/ncnn.zip -d /tmp/ncnn
+          mkdir -p app/src/main/cpp/ncnn
+          cp -r /tmp/ncnn/ncnn-20261020-android/arm64-v8a/. app/src/main/cpp/ncnn/
+          ls app/src/main/cpp/ncnn/lib/cmake/ncnn
       - name: Build release APK
         env:
           VERSION_CODE: ${{ github.run_number }}

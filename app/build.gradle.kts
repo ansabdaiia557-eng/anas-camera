@@ -7,6 +7,7 @@ android {
     lint { abortOnError = false; checkReleaseBuilds = false }
     namespace = "com.anas.camera"
     compileSdk = 34
+    ndkVersion = "26.1.10909125"
 
     defaultConfig {
         applicationId = "com.anas.camera"
@@ -14,6 +15,24 @@ android {
         targetSdk = 34
         versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 1
         versionName = "1." + (System.getenv("VERSION_CODE")?.toIntOrNull() ?: 1)
+        // one ABI: his phone is arm64, and the model is 33 MB on its own
+        ndk { abiFilters += listOf("arm64-v8a") }
+        externalNativeBuild {
+            cmake { arguments += listOf("-DANDROID_STL=c++_shared") }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+
+    androidResources {
+        // the model is read straight out of the APK by the native loader; compressing it
+        // would mean unpacking 33 MB into the data directory on install
+        noCompress += listOf("bin", "param")
     }
 
     signingConfigs {

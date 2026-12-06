@@ -243,8 +243,11 @@ class MainActivity : ComponentActivity() {
 
     private fun applyZoom(z: Float) {
         val cam = camera
-        val maxZoom = cam?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 8f
-        zoom = z.coerceIn(1f, maxZoom.coerceAtLeast(1f))
+        // He asked for continuous zoom up to 10x. The camera's own ceiling is the hard limit;
+        // the ratio is printed with one decimal so the pinch is visible while it happens.
+        val ceiling = cam?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 8f
+        val maxZoom = ceiling.coerceIn(1f, 10f)
+        zoom = z.coerceIn(1f, maxZoom)
         if (cam != null) {
             try {
                 cam.cameraControl.setZoomRatio(zoom)
@@ -427,8 +430,30 @@ class MainActivity : ComponentActivity() {
         }
         if (rotation != 0) src = rotate(src, rotation)
 
+        // The model first. It measures one tile on this phone, decides how much of the frame
+        // fits the time budget, and comes back at full size as a guide for the pipeline. Any
+        // failure here is a line on the card, not a dead photo: the classical path still runs.
+        var modelBmp: Bitmap? = null
+        var modelNote = ""
+        try {
+            val out = SuperRes.run(assets, src, 30000L) { pct, label -> ui.post { showProgress(pct, label) } }
+            if (out != null) {
+                modelBmp = out.bmp
+                val secs = Math.round(out.ms / 100.0) / 10.0
+                val mp = Math.round(out.proxyW.toLong() * out.proxyH / 1000.0) / 1000.0
+                modelNote = "النموذج: " + secs + " ث · " + mp + " ميجابكسل · " + out.tiles + " بلاطة"
+            } else {
+                modelNote = "النموذج اتخطى: " + SuperRes.lastReason
+            }
+        } catch (t: Throwable) {
+            modelBmp = null
+            modelNote = "النموذج اتخطى: " + (t.message ?: "فشل")
+        }
+        val note = modelNote
+        val mBmp = modelBmp
+
         val result: EnhanceResult? = try {
-            Enhance.run(src, upscale) { pct, label -> ui.post { showProgress(pct, label) } }
+            Enhance.run(src, upscale, { pct, label -> ui.post { showProgress(pct, label) } }, mBmp)
         } catch (oom: OutOfMemoryError) {
             // a 12 MP photo is a lot of memory on a busy phone: drop to half size and go again
             try { src.recycle() } catch (e: Throwable) {}
@@ -455,6 +480,7 @@ class MainActivity : ComponentActivity() {
             fail("المعالجة فشلت")
             return
         }
+        if (mBmp != null) try { mBmp.recycle() } catch (e: Throwable) {}
 
         if (enhanced.rejected || enhanced.unchanged) {
             // either the pipeline refused its own result or it had nothing to add. Either
@@ -503,7 +529,8 @@ class MainActivity : ComponentActivity() {
             lastBefore = before
             lastAfter = after
             val secs = Math.round(enhanced.ms / 100.0) / 10.0
-            lastNotes = enhanced.notes + ("الوقت " + secs + " ث")
+            lastNotes = enhanced.notes + ("الوقت " + secs + " ث") +
+                (if (note.isEmpty()) emptyList<String>() else listOf(note))
             lastDetails = enhanced.details
             lastUri = uri
             thumb.setImageBitmap(after)

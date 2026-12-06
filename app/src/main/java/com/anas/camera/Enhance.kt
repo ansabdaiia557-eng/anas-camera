@@ -133,8 +133,8 @@ class EnhanceResult(
  */
 object Enhance {
 
-    fun run(src: Bitmap, allowUpscale: Boolean, onStage: (Int, String) -> Unit): EnhanceResult {
-        val first = pass(src, allowUpscale, onStage, false)
+    fun run(src: Bitmap, allowUpscale: Boolean, onStage: (Int, String) -> Unit, model: Bitmap? = null): EnhanceResult {
+        val first = pass(src, allowUpscale, onStage, false, model)
         if (first.unchanged) {
             // nothing worth writing: hand the original back and say so rather than save a
             // second file that looks the same
@@ -148,7 +148,7 @@ object Enhance {
         // The result moved far enough from the original that it is not a fix any more.
         // Redo it with the colour path switched off: tone and detail only, hue untouched.
         onStage(90, "نسخة أهدى")
-        val safe = pass(src, false, onStage, true)
+        val safe = pass(src, false, onStage, true, null)
         if (!safe.suspect) {
             val notes = ArrayList<String>()
             notes.add("النسخة الكاملة بعّدت عن الأصل، فاتعملت نسخة أهدى")
@@ -175,7 +175,8 @@ object Enhance {
         src: Bitmap,
         allowUpscale: Boolean,
         onStage: (Int, String) -> Unit,
-        conservative: Boolean
+        conservative: Boolean,
+        model: Bitmap? = null
     ): Pass {
         val t0 = System.currentTimeMillis()
         val notes = ArrayList<String>()
@@ -266,6 +267,33 @@ object Enhance {
 
         onStage(80, "دمج الصورة")
         merge(pix, y, cb, cr, w, h)
+
+        // The bundled model works on pixels and takes no prompt. It comes back at the size of
+        // the original and is mixed in at a fixed strength; the luma is then re-derived so the
+        // improvement check and the guard judge the frame that is actually written, not the one
+        // from before the mix.
+        if (model != null && model.width == w && model.height == h) {
+            onStage(86, "دمج النموذج")
+            val mp = IntArray(n)
+            model.getPixels(mp, 0, w, 0, 0, w, h)
+            val k = 0.35f
+            for (i in 0 until n) {
+                val a = pix[i]
+                val b = mp[i]
+                val ar = (a shr 16) and 0xff
+                val ag = (a shr 8) and 0xff
+                val ab = a and 0xff
+                val br = (b shr 16) and 0xff
+                val bg = (b shr 8) and 0xff
+                val bb = b and 0xff
+                val rr = (ar + ((br - ar) * k)).toInt().coerceIn(0, 255)
+                val rg = (ag + ((bg - ag) * k)).toInt().coerceIn(0, 255)
+                val rb = (ab + ((bb - ab) * k)).toInt().coerceIn(0, 255)
+                pix[i] = (0xff shl 24) or (rr shl 16) or (rg shl 8) or rb
+            }
+            split(pix, y, cb, cr, w, h)
+            det.add("النموذج: دمج " + Math.round(k * 100) + "%")
+        }
 
         var outW = w
         var outH = h
