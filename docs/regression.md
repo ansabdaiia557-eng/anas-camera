@@ -84,3 +84,41 @@ The conclusion is not "local contrast is bad", it is that it cannot run on the r
 It needs a base/detail split over an already-denoised luma (bilateral or guided), with the
 strength tied to the measured noise of that region. That is the next piece of work, and it
 gets tested against the room frame once the original arrives.
+
+## The bundled super-resolution model, measured (build 17)
+
+Build 17 shipped Real-ESRGAN x4plus (33.4 MB, ncnn, tiled at 128 px) and a 35% blend into the
+classical result. It was measured on crops of his room photo against the classical pipeline,
+using the exact network: 4x output, scaled back to the crop size, then the same metrics.
+
+| crop | | luma | sharpness (mean abs gradient) |
+| --- | --- | --- | --- |
+| 256 centre | original | 105.9 | 2.19 |
+| | model | 106.3 | 1.85 (-15%) |
+| | classical | 100.8 | 3.84 (+75%) |
+| | classical + model 35% | 102.7 | 3.04 |
+| 256 darkest | original | 48.6 | 1.24 |
+| | model | 48.3 | 1.04 (-16%) |
+| | classical | 54.8 | 2.08 (+68%) |
+| | classical + model 35% | 52.5 | 1.61 |
+
+The 128 px crops showed the same pattern. Two conclusions, both load-bearing:
+
+1. The model does not lift a dark frame. Luma 48.6 to 48.3 is nothing, which is the same
+   complaint that killed the earlier builds, now coming from a real network.
+2. A super-resolution generator produces smooth output. Scaled back to the original size it
+   throws away acutance the original had, and mixed into the classical result it drags the
+   classical sharpness down by about a fifth on the dark area.
+
+This is the model's best case: the crops were fed at full resolution. In the app the model has
+to run on a proxy below native resolution, so it can only be softer than this.
+
+Cost: the same 256x256 crop (0.065 MP) took 38 s on a desktop CPU. His 12 MP frame is 185x
+that, so a full-frame run is roughly two hours of desktop CPU, and the Snapdragon 720G is
+slower still. The app measured one tile first and shrank the proxy to fit a 30 s budget, which
+is why the shipped behaviour was a model running on a resolution too small to matter.
+
+Decision: the model is out of the app and out of the APK (`models/` at the repo root,
+`src/main/cpp` retained, `modelEnabled = false` in MainActivity). The APK went back to its
+classical size. The path back is one line plus the two gradle blocks, once there is a model
+that wins this table.
