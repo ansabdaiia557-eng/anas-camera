@@ -4,7 +4,11 @@ import org.json.JSONObject
 
 /**
  * Layer 2: the numbers. A model never decides a parameter value; it only says what the
- * photo is, and this file turns that into caps the pipeline already understands.
+ * photo is and what each element needs, and this file turns that into caps the pipeline
+ * already understands.
+ *
+ * Strictest wins: every element that asks for less brightening or less sharpening pulls the
+ * whole frame back, because a photo is written once and an element cannot be re-done later.
  */
 class Plan(
     val policy: String,
@@ -42,21 +46,39 @@ object Planner {
         "mixed lighting" to "dark"
     )
 
-    fun from(a: Analyst.Analysis): Plan {
-        val policy = POLICIES[a.lighting.trim().lowercase()] ?: "daylight"
-        var gainCap = when (policy) {
-            "dark" -> 1.18f
-            "cool" -> 1.60f
-            "warm" -> 1.50f
-            else -> 1.40f
-        }
-        // intent.max_brighten_ev is an absolute cap on top of the policy's
-        val ev = a.maxEv.toFloat().coerceIn(0f, 2f)
-        gainCap = minOf(gainCap, Math.pow(2.0, ev.toDouble()).toFloat())
+    /** How far a frame of this class may be lifted at all. A night frame stays night. */
+    private fun policyCap(policy: String): Float = when (policy) {
+        "dark" -> 1.18f
+        "cool" -> 1.60f
+        "warm" -> 1.50f
+        else -> 1.40f
+    }
 
+    fun from(a: Analyst.Analysis, verdicts: List<Analyst.Verdict> = emptyList()): Plan {
+        val policy = POLICIES[a.lighting.trim().lowercase()] ?: "daylight"
+        var cap = policyCap(policy)
+
+        // The model's own ceiling, but a frame it measured as underexposed while asking for
+        // zero lift is contradicting itself: that zero means "unspecified", not "leave it dark".
+        var ev = a.maxEv
+        if (ev <= 0.0 && a.exposure.equals("under", ignoreCase = true)) ev = 0.6
+        cap = minOf(cap, Math.pow(2.0, ev.coerceIn(0.0, 2.0)).toFloat())
+
+        // Element verdicts: the strictest ceiling wins.
         var sharpen = 1f
-        // region ceilings: faces and text are never sharpened hard, and skin is never
-        // smoothed into plastic
+        val kept = ArrayList<String>()
+        for (v in verdicts) {
+            if (!v.present) continue
+            kept.add(v.element)
+            if (v.maxEv > 0.0) cap = minOf(cap, Math.pow(2.0, v.maxEv.coerceIn(0.0, 2.0)).toFloat())
+            if (v.detail == "low") sharpen = minOf(sharpen, 0.85f)
+            when (v.element) {
+                "face", "eyes", "skin" -> sharpen = minOf(sharpen, 0.85f)
+                "text" -> sharpen = minOf(sharpen, 0.80f)
+            }
+        }
+
+        // Region ceilings from pass 1, for the elements that never got a specialised call.
         val regions = a.regions
         for (i in 0 until regions.length()) {
             val r = regions.optJSONObject(i) ?: continue
@@ -66,8 +88,10 @@ object Planner {
                 "text" -> sharpen = minOf(sharpen, 0.80f)
             }
         }
-        val note = "المحلل: " + a.lighting + " · " + policy
-        return Plan(policy, gainCap, policy == "dark", sharpen, note)
+
+        val elements = if (kept.isEmpty()) "" else " · " + kept.joinToString("+")
+        val note = "المحلل: " + a.lighting + " · " + policy + elements
+        return Plan(policy, cap, policy == "dark", sharpen, note)
     }
 
     fun describe(raw: JSONObject): String = raw.optString("lighting", "?")

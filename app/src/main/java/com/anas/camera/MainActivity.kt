@@ -457,8 +457,17 @@ class MainActivity : ComponentActivity() {
                 ui.post { showProgress(3, "المحلل بيقرأ الصورة") }
                 val a = Analyst.run(src, cfg)
                 if (a != null) {
-                    plan = Planner.from(a)
-                    analystNote = plan.note
+                    // Pass 2: a specialised prompt per element the first pass found, each
+                    // asked its own question under this lighting class. Two calls at most,
+                    // run together, and any that fail are dropped rather than guessed at.
+                    val names = Analyst.topElements(a, 2)
+                    var verdicts = emptyList<Analyst.Verdict>()
+                    if (names.isNotEmpty()) {
+                        ui.post { showProgress(4, "تحليل " + names.joinToString(" و ")) }
+                        verdicts = Analyst.askElements(src, cfg, a.lighting, names)
+                    }
+                    plan = Planner.from(a, verdicts)
+                    analystNote = plan.note + " · " + shortModel(a.model)
                 } else {
                     analystNote = "المحلل مرجعش JSON صالح، المسار المحلي اشتغل"
                 }
@@ -603,6 +612,11 @@ class MainActivity : ComponentActivity() {
         box.addView(model)
         box.addView(TextView(this).apply { text = "المفتاح" })
         box.addView(key)
+        val fallback = EditText(this)
+        fallback.hint = "موديل بديل لو الأول فشل"
+        fallback.setText(cfg.fallback)
+        box.addView(TextView(this).apply { text = "الموديل البديل" })
+        box.addView(fallback)
         val space = EditText(this)
         space.hint = "https://username-space.hf.space"
         space.setText(cfg.spaceUrl)
@@ -629,6 +643,7 @@ class MainActivity : ComponentActivity() {
                         url.text.toString(),
                         model.text.toString(),
                         key.text.toString(),
+                        fallback.text.toString(),
                         space.text.toString(),
                         spaceToken.text.toString()
                     )
