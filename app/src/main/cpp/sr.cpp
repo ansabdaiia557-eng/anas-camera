@@ -4,6 +4,7 @@
 #include <android/log.h>
 #include <mutex>
 #include <cstdint>
+#include <cstring>
 #include "net.h"
 #ifdef NCNN_VULKAN
 #include "gpu.h"
@@ -13,29 +14,36 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
+// How a model wants its input. The three families in the bundle are not interchangeable:
+// the Real-ESRGAN family takes three planes in 0..1, RealCUGAN trims a border and needs the
+// caller to pad it back, and SRMD wants the noise level baked in as sixteen extra planes.
+#define KIND_PLAIN 0
+#define KIND_CUGAN 1
+#define KIND_SRMD  2
+
 static ncnn::Net g_net;
 static std::mutex g_mtx;
 static bool g_loaded = false;
 static bool g_gpu = false;
 static AAssetManager* g_mgr = nullptr;
 
-// Load the network, on the GPU when there is one and on the CPU otherwise.
-//
-// Vulkan is the difference between the 52.5 seconds v28 measured on his phone and the
-// seconds the other apps report: this network is a hundred-odd convolutions and a phone
-// CPU does them one at a time. Nothing is claimed until his own device prints the number.
+static char g_param[96] = {0};
+static char g_bin[96] = {0};
+static char g_in[32] = {0};
+static char g_out[32] = {0};
+static int g_scale = 4;
+static int g_kind = KIND_PLAIN;
+
 static bool loadWith(bool gpu) {
     g_net.clear();
     g_net.opt.use_vulkan_compute = gpu;
     g_net.opt.num_threads = 4;
-    // packing off on purpose: the output is read plane by plane, and a packed layout would
-    // need a different read path for no gain at these tile sizes
     g_net.opt.use_packing_layout = false;
     g_net.opt.use_fp16_packed = false;
     g_net.opt.use_fp16_storage = true;
     g_net.opt.use_fp16_arithmetic = true;
-    if (g_net.load_param(g_mgr, "models/realesrgan-x4plus.param") != 0) return false;
-    if (g_net.load_model(g_mgr, "models/realesrgan-x4plus.bin") != 0) return false;
+    if (g_net.load_param(g_mgr, g_param) != 0) return false;
+    if (g_net.load_model(g_mgr, g_bin) != 0) return false;
     g_gpu = gpu;
     return true;
 }
@@ -46,26 +54,35 @@ static inline float at(const ncnn::Mat& m, int c, int i) {
     return (float)((const __fp16*)p)[i];
 }
 
-// One tile through the loaded net. Returns false on a bad extract so the caller can decide
-// whether to retry on the other device.
+// CUGAN trims (19 * scale) pixels off each side of its own output; we pad by 19 first so the
+// result is exactly scale times the tile.
+#define CUGAN_PAD 19
+
 static bool runTile(const ncnn::Mat& in, int w, int h, void* op, size_t stride) {
     ncnn::Extractor ex = g_net.create_extractor();
     ex.set_light_mode(true);
-    ex.input("data", in);
+    ex.input(g_in, in);
     ncnn::Mat out;
-    if (ex.extract("output", out) != 0 || out.w != w * 4 || out.h != h * 4 ||
-        out.c < 3 || out.elempack != 1) {
-        LOGE("extract failed w=%d h=%d c=%d pack=%d got=%d x %d gpu=%d",
-             w, h, out.c, out.elempack, out.w, out.h, (int)g_gpu);
+    if (ex.extract(g_out, out) != 0 || out.c < 3 || out.elempack != 1) {
+        LOGE("extract failed w=%d h=%d c=%d pack=%d gpu=%d", w, h, out.c, out.elempack, (int)g_gpu);
         return false;
     }
-    const int ow = out.w;
-    for (int y = 0; y < out.h; y++) {
+    const int s = g_scale;
+    // where the real tile starts inside what the model returned
+    const int ox = (g_kind == KIND_CUGAN) ? CUGAN_PAD * s : 0;
+    const int oy = ox;
+    if (out.w < ox + w * s || out.h < oy + h * s) {
+        LOGE("model returned %d x %d, needed %d x %d", out.w, out.h, ox + w * s, oy + h * s);
+        return false;
+    }
+    for (int y = 0; y < h * s; y++) {
         uint32_t* row = (uint32_t*)((uint8_t*)op + (size_t)y * stride);
-        for (int x = 0; x < ow; x++) {
-            int r = (int)(at(out, 0, y * ow + x) * 255.f + 0.5f);
-            int g = (int)(at(out, 1, y * ow + x) * 255.f + 0.5f);
-            int b = (int)(at(out, 2, y * ow + x) * 255.f + 0.5f);
+        const int sy = oy + y;
+        for (int x = 0; x < w * s; x++) {
+            const int sx = ox + x;
+            int r = (int)(at(out, 0, sy * out.w + sx) * 255.f + 0.5f);
+            int g = (int)(at(out, 1, sy * out.w + sx) * 255.f + 0.5f);
+            int b = (int)(at(out, 2, sy * out.w + sx) * 255.f + 0.5f);
             r = r < 0 ? 0 : (r > 255 ? 255 : r);
             g = g < 0 ? 0 : (g > 255 ? 255 : g);
             b = b < 0 ? 0 : (b > 255 ? 255 : b);
@@ -76,14 +93,30 @@ static bool runTile(const ncnn::Mat& in, int w, int h, void* op, size_t stride) 
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_com_anas_camera_SrEngine_nativeLoad(JNIEnv* env, jclass clazz, jobject assetManager) {
+Java_com_anas_camera_SrEngine_nativeLoad(JNIEnv* env, jclass clazz, jobject assetManager,
+                                         jstring paramPath, jstring binPath,
+                                         jstring inBlob, jstring outBlob,
+                                         jint scale, jint kind) {
     std::lock_guard<std::mutex> lock(g_mtx);
-    if (g_loaded) return 0;
     g_mgr = AAssetManager_fromJava(env, assetManager);
     if (!g_mgr) return -10;
+    const char* p = env->GetStringUTFChars(paramPath, nullptr);
+    const char* b = env->GetStringUTFChars(binPath, nullptr);
+    const char* i = env->GetStringUTFChars(inBlob, nullptr);
+    const char* o = env->GetStringUTFChars(outBlob, nullptr);
+    strncpy(g_param, p, sizeof(g_param) - 1);
+    strncpy(g_bin, b, sizeof(g_bin) - 1);
+    strncpy(g_in, i, sizeof(g_in) - 1);
+    strncpy(g_out, o, sizeof(g_out) - 1);
+    env->ReleaseStringUTFChars(paramPath, p);
+    env->ReleaseStringUTFChars(binPath, b);
+    env->ReleaseStringUTFChars(inBlob, i);
+    env->ReleaseStringUTFChars(outBlob, o);
+    g_scale = scale < 1 ? 1 : (scale > 4 ? 4 : scale);
+    g_kind = kind;
+    g_loaded = false;
 #ifdef NCNN_VULKAN
     int gpus = ncnn::get_gpu_count();
-    LOGI("vulkan build, gpus=%d", gpus);
     if (gpus > 0 && loadWith(true)) {
         g_loaded = true;
         return 0;
@@ -109,7 +142,8 @@ Java_com_anas_camera_SrEngine_nativeTile(JNIEnv* env, jclass clazz, jobject inBm
     if (oi.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return JNI_FALSE;
     const int w = (int)ii.width;
     const int h = (int)ii.height;
-    if ((int)oi.width != w * 4 || (int)oi.height != h * 4) return JNI_FALSE;
+    const int s = g_scale;
+    if ((int)oi.width != w * s || (int)oi.height != h * s) return JNI_FALSE;
 
     void* ip = nullptr;
     void* op = nullptr;
@@ -119,23 +153,42 @@ Java_com_anas_camera_SrEngine_nativeTile(JNIEnv* env, jclass clazz, jobject inBm
         return JNI_FALSE;
     }
 
-    // ARGB_8888 in memory is BGRA byte order: the int is 0xAARRGGBB.
-    // The weights in models/ are the original PyTorch weights, checked value for value, and
-    // that network takes 0..1 input. Feeding it 0..255 makes it return a clipped white mess,
-    // so the scale is applied here and undone on the way out.
-    ncnn::Mat in(w, h, 3);
+    // ARGB_8888 in memory is BGRA byte order: the int is 0xAARRGGBB. The weights take 0..1
+    // input, so the scale is applied here and undone on the way out.
+    const int pad = (g_kind == KIND_CUGAN) ? CUGAN_PAD : 0;
+    const int pw = w + 2 * pad;
+    const int ph = h + 2 * pad;
+    const int planes = (g_kind == KIND_SRMD) ? 19 : 3;
+    ncnn::Mat in(pw, ph, planes);
     {
         float* pr = in.channel(0);
         float* pg = in.channel(1);
         float* pb = in.channel(2);
-        for (int y = 0; y < h; y++) {
-            const uint32_t* row = (const uint32_t*)((const uint8_t*)ip + (size_t)y * ii.stride);
-            for (int x = 0; x < w; x++) {
-                const uint32_t p = row[x];
-                pr[y * w + x] = (float)((p >> 16) & 0xff) / 255.f;
-                pg[y * w + x] = (float)((p >> 8) & 0xff) / 255.f;
-                pb[y * w + x] = (float)(p & 0xff) / 255.f;
+        for (int y = 0; y < ph; y++) {
+            // reflect the edge for the CUGAN border so the padding is not a black frame
+            int sy = y - pad;
+            if (sy < 0) sy = -sy;
+            if (sy >= h) sy = 2 * (h - 1) - sy;
+            if (sy < 0) sy = 0;
+            if (sy >= h) sy = h - 1;
+            const uint32_t* row = (const uint32_t*)((const uint8_t*)ip + (size_t)sy * ii.stride);
+            for (int x = 0; x < pw; x++) {
+                int sx = x - pad;
+                if (sx < 0) sx = -sx;
+                if (sx >= w) sx = 2 * (w - 1) - sx;
+                if (sx < 0) sx = 0;
+                if (sx >= w) sx = w - 1;
+                const uint32_t p = row[sx];
+                const int j = y * pw + x;
+                pr[j] = (float)((p >> 16) & 0xff) / 255.f;
+                pg[j] = (float)((p >> 8) & 0xff) / 255.f;
+                pb[j] = (float)(p & 0xff) / 255.f;
             }
+        }
+        // SRMD carries the noise level as extra planes; 3/255 is its own default of "medium"
+        for (int c = 3; c < planes; c++) {
+            float* pc = in.channel(c);
+            for (int j = 0; j < pw * ph; j++) pc[j] = 3.f / 255.f;
         }
     }
 
@@ -145,8 +198,6 @@ Java_com_anas_camera_SrEngine_nativeTile(JNIEnv* env, jclass clazz, jobject inBm
         if (g_loaded) {
             ok = runTile(in, w, h, op, oi.stride);
 #ifdef NCNN_VULKAN
-            // A GPU that refuses this network once is not going to start working: drop to the
-            // CPU for the rest of the run rather than fail the photo.
             if (!ok && g_gpu) {
                 LOGE("gpu tile failed, falling back to cpu");
                 if (loadWith(false)) ok = runTile(in, w, h, op, oi.stride);

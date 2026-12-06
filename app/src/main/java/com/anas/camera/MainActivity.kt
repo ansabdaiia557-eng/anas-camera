@@ -504,12 +504,15 @@ class MainActivity : ComponentActivity() {
         var modelBmp: Bitmap? = null
         var modelNote = ""
         if (cfg.modelOn) try {
-            val out = SuperRes.run(assets, src, 30000L) { pct, label -> ui.post { showProgress(pct, label) } }
+            val mdl = if (cfg.modelId == "auto" || cfg.modelId.isEmpty())
+                SuperRes.pick(plan?.scene)
+            else SuperRes.byId(cfg.modelId) ?: SuperRes.pick(plan?.scene)
+            val out = SuperRes.run(assets, src, 30000L, mdl) { pct, label -> ui.post { showProgress(pct, label) } }
             if (out != null) {
                 modelBmp = out.bmp
                 val secs = Math.round(out.ms / 100.0) / 10.0
                 val mp = Math.round(out.proxyW.toLong() * out.proxyH / 1000.0) / 1000.0
-                modelNote = "النموذج: " + secs + " ث · " + mp + " ميجابكسل · " + out.tiles + " بلاطة" +
+                modelNote = "النموذج " + mdl.id + ": " + secs + " ث · " + mp + " ميجابكسل · " + out.tiles + " بلاطة" +
                     " · " + (if (SrEngine.gpu()) "GPU" else "CPU")
                 // The only honest source for this number is his own phone: record what it took
                 Settings.saveModelMs(this, out.ms)
@@ -655,6 +658,26 @@ class MainActivity : ComponentActivity() {
                 "آخر قياس على جهازك: " + (Math.round(lastMs / 100.0) / 10.0) + " ثانية"
             else "الوقت: لسه ما اتقاسش على جهازك. أول صورة تشتغل بيها هيقيسها ويكتبها هنا."
         })
+        // Which network runs. Automatic is the default and it only claims what was measured.
+        val modelBtn = Button(this)
+        fun labelFor(id: String): String =
+            if (id == "auto" || id.isEmpty()) "تلقائي (حسب نوع الصورة)"
+            else SuperRes.byId(id)?.label ?: "تلقائي (حسب نوع الصورة)"
+        modelBtn.text = "الموديل: " + labelFor(cfg.modelId)
+        modelBtn.setOnClickListener {
+            val labels = ArrayList<String>()
+            labels.add(labelFor("auto"))
+            SuperRes.MODELS.forEach { labels.add(it.label) }
+            AlertDialog.Builder(this)
+                .setTitle("اختار الموديل")
+                .setItems(labels.toTypedArray()) { _, which ->
+                    val id = if (which == 0) "auto" else SuperRes.MODELS[which - 1].id
+                    Settings.saveModelId(this, id)
+                    modelBtn.text = "الموديل: " + labels[which]
+                }
+                .show()
+        }
+        box.addView(modelBtn)
         box.addView(TextView(this).apply {
             text = "لو سيبتها فاضية، التطبيق شغال محلياً زي ما هو. المفتاح بيتحفظ على الجهاز بس."
             textSize = 12f

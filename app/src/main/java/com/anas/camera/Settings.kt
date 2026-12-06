@@ -29,7 +29,9 @@ object Settings {
         val fallback: String = "",
         val appVersion: String = "v23",
         /** The big restoration network. Off until he turns it on: it is minutes, not seconds. */
-        val modelOn: Boolean = false
+        val modelOn: Boolean = false,
+        /** "auto" picks from the scene; anything else is a model id from SuperRes.MODELS. */
+        val modelId: String = "auto"
     ) {
         fun usable(): Boolean = baseUrl.isNotBlank() && model.isNotBlank() && key.isNotBlank()
 
@@ -46,7 +48,8 @@ object Settings {
             p.getString("key", "") ?: "",
             p.getString("fallback", DEFAULT_FALLBACK) ?: DEFAULT_FALLBACK,
             p.getString("appVersion", "v23") ?: "v23",
-            p.getBoolean("modelOn", false)
+            p.getBoolean("modelOn", false),
+            p.getString("modelId", "auto") ?: "auto"
         )
     }
 
@@ -57,7 +60,12 @@ object Settings {
             .putString("fallback", cfg.fallback.trim())
             .putString("appVersion", cfg.appVersion.trim())
             .putBoolean("modelOn", cfg.modelOn)
+            .putString("modelId", cfg.modelId)
             .apply()
+    }
+
+    fun saveModelId(c: Context, id: String) {
+        c.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit().putString("modelId", id).apply()
     }
 
     /** The last measured time the network took on this phone, or -1 if it has never run here. */

@@ -21,6 +21,50 @@ import kotlin.math.sqrt
 object SuperRes {
 
     private const val TILE = 128
+
+    const val KIND_PLAIN = 0
+    const val KIND_CUGAN = 1
+    const val KIND_SRMD = 2
+
+    /**
+     * One bundled network. They are not interchangeable: the scale differs, and RealCUGAN and
+     * SRMD need their input prepared differently. Everything the engine needs is here, so a
+     * new model is a line in this list and two files in assets/models/.
+     */
+    class Model(
+        val id: String,
+        val label: String,
+        val scale: Int,
+        val kind: Int,
+        val inBlob: String,
+        val outBlob: String
+    ) {
+        val param: String get() = "models/" + id + ".param"
+        val bin: String get() = "models/" + id + ".bin"
+    }
+
+    val MODELS = listOf(
+        Model("realesrgan-x4plus", "Real-ESRGAN x4plus · 33MB", 4, KIND_PLAIN, "data", "output"),
+        Model("nomos8k", "Nomos8k x4 · 33MB", 4, KIND_PLAIN, "data", "output"),
+        Model("sourcebook", "Real-ESRGAN SourceBook x2 · 33MB", 2, KIND_PLAIN, "data", "output"),
+        Model("v3gen", "Real-ESRGAN v3 عام · 2.4MB", 4, KIND_PLAIN, "data", "output"),
+        Model("cugan2x", "RealCUGAN 2x · 2.6MB", 2, KIND_CUGAN, "in0", "out0"),
+        Model("srmd", "SRMD x4 · 3.1MB", 4, KIND_SRMD, "input", "output"),
+        Model("esrgan_anime", "Real-ESRGAN أنمي · 8.9MB", 4, KIND_PLAIN, "data", "output"),
+        Model("v3anime", "Real-ESRGAN v3 أنمي · 1.2MB", 4, KIND_PLAIN, "data", "output")
+    )
+
+    fun byId(id: String): Model? = MODELS.firstOrNull { it.id == id }
+
+    /**
+     * The automatic pick, and it only claims what was measured: x4plus is the only network
+     * that raised detail on his photos without raising the noise, and on a page RealCUGAN is
+     * the one that keeps the paper white. Everything else is a manual choice.
+     */
+    fun pick(scene: String?): Model {
+        val base = byId("realesrgan-x4plus")!!
+        return if (scene == Scene.DOCUMENT) byId("cugan2x") ?: base else base
+    }
     private const val PAD = 12
 
     class Out(
@@ -36,9 +80,9 @@ object SuperRes {
     var lastReason: String = ""
         private set
 
-    fun run(am: AssetManager, src: Bitmap, budgetMs: Long, onProgress: (Int, String) -> Unit): Out? {
+    fun run(am: AssetManager, src: Bitmap, budgetMs: Long, model: Model, onProgress: (Int, String) -> Unit): Out? {
         lastReason = ""
-        if (!SrEngine.ensure(am)) {
+        if (!SrEngine.ensure(am, model)) {
             lastReason = "المحرك مش محمّل (" + SrEngine.reason() + ")"
             return null
         }
@@ -55,7 +99,7 @@ object SuperRes {
             var tileOut: Bitmap? = null
             try {
                 crop = Bitmap.createBitmap(src, 0, 0, cal, cal)
-                tileOut = Bitmap.createBitmap(cal * 4, cal * 4, Bitmap.Config.ARGB_8888)
+                tileOut = Bitmap.createBitmap(cal * model.scale, cal * model.scale, Bitmap.Config.ARGB_8888)
                 val t1 = System.currentTimeMillis()
                 val good = SrEngine.nativeTile(crop, tileOut)
                 calMs = (System.currentTimeMillis() - t1).coerceAtLeast(1L)
@@ -88,7 +132,7 @@ object SuperRes {
         val big: Bitmap
         try {
             proxy = Bitmap.createScaledBitmap(src, pw, ph, true)
-            big = Bitmap.createBitmap(pw * 4, ph * 4, Bitmap.Config.ARGB_8888)
+            big = Bitmap.createBitmap(pw * model.scale, ph * model.scale, Bitmap.Config.ARGB_8888)
         } catch (oom: Throwable) {
             lastReason = "مفيش ذاكرة كفاية للنموذج"
             return null
@@ -117,10 +161,11 @@ object SuperRes {
                 var subOut: Bitmap? = null
                 try {
                     sub = Bitmap.createBitmap(proxy, sx, sy, sw, sh)
-                    subOut = Bitmap.createBitmap(sw * 4, sh * 4, Bitmap.Config.ARGB_8888)
+                    subOut = Bitmap.createBitmap(sw * model.scale, sh * model.scale, Bitmap.Config.ARGB_8888)
                     if (SrEngine.nativeTile(sub, subOut)) {
-                        val srcRect = Rect((x0 - sx) * 4, (y0 - sy) * 4, (x0 - sx + tw) * 4, (y0 - sy + th) * 4)
-                        val dstRect = Rect(x0 * 4, y0 * 4, (x0 + tw) * 4, (y0 + th) * 4)
+                        val sc = model.scale
+                        val srcRect = Rect((x0 - sx) * sc, (y0 - sy) * sc, (x0 - sx + tw) * sc, (y0 - sy + th) * sc)
+                        val dstRect = Rect(x0 * sc, y0 * sc, (x0 + tw) * sc, (y0 + th) * sc)
                         canvas.drawBitmap(subOut, srcRect, dstRect, paint)
                     } else {
                         failed = true
@@ -191,12 +236,15 @@ object SrEngine {
     private var loaded = false
     private var why = ""
 
-    fun ensure(am: AssetManager): Boolean {
-        if (tried) return loaded
+    private var loadedId = ""
+
+    fun ensure(am: AssetManager, model: SuperRes.Model): Boolean {
+        if (tried && loadedId == model.id) return loaded
         tried = true
+        loadedId = model.id
         try {
             System.loadLibrary("sr")
-            val r = nativeLoad(am)
+            val r = nativeLoad(am, model.param, model.bin, model.inBlob, model.outBlob, model.scale, model.kind)
             loaded = r == 0
             if (!loaded) why = "load=" + r
         } catch (t: Throwable) {
@@ -211,7 +259,7 @@ object SrEngine {
     /** True when the network is running on the GPU. His phone prints which one it used. */
     fun gpu(): Boolean = try { nativeGpu() } catch (t: Throwable) { false }
 
-    external fun nativeLoad(am: AssetManager): Int
+    external fun nativeLoad(am: AssetManager, param: String, bin: String, inBlob: String, outBlob: String, scale: Int, kind: Int): Int
     external fun nativeTile(inBmp: Bitmap, outBmp: Bitmap): Boolean
     external fun nativeGpu(): Boolean
 }
