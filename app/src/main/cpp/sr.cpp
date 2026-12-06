@@ -59,7 +59,10 @@ Java_com_anas_camera_SrEngine_nativeTile(JNIEnv* env, jclass clazz, jobject inBm
         return JNI_FALSE;
     }
 
-    // ARGB_8888 in memory is BGRA byte order: the int is 0xAARRGGBB
+    // ARGB_8888 in memory is BGRA byte order: the int is 0xAARRGGBB.
+    // The weights in models/ are the original PyTorch weights, checked value for value, and
+    // that network takes 0..1 input. Feeding it 0..255 makes it return a clipped white mess,
+    // so the scale is applied here and undone on the way out.
     ncnn::Mat in(w, h, 3);
     {
         float* pr = in.channel(0);
@@ -69,9 +72,9 @@ Java_com_anas_camera_SrEngine_nativeTile(JNIEnv* env, jclass clazz, jobject inBm
             const uint32_t* row = (const uint32_t*)((const uint8_t*)ip + (size_t)y * ii.stride);
             for (int x = 0; x < w; x++) {
                 const uint32_t p = row[x];
-                pr[y * w + x] = (float)((p >> 16) & 0xff);
-                pg[y * w + x] = (float)((p >> 8) & 0xff);
-                pb[y * w + x] = (float)(p & 0xff);
+                pr[y * w + x] = (float)((p >> 16) & 0xff) / 255.f;
+                pg[y * w + x] = (float)((p >> 8) & 0xff) / 255.f;
+                pb[y * w + x] = (float)(p & 0xff) / 255.f;
             }
         }
     }
@@ -90,9 +93,9 @@ Java_com_anas_camera_SrEngine_nativeTile(JNIEnv* env, jclass clazz, jobject inBm
                 for (int y = 0; y < out.h; y++) {
                     uint32_t* row = (uint32_t*)((uint8_t*)op + (size_t)y * oi.stride);
                     for (int x = 0; x < ow; x++) {
-                        int r = (int)(at(out, 0, y * ow + x) + 0.5f);
-                        int g = (int)(at(out, 1, y * ow + x) + 0.5f);
-                        int b = (int)(at(out, 2, y * ow + x) + 0.5f);
+                        int r = (int)(at(out, 0, y * ow + x) * 255.f + 0.5f);
+                        int g = (int)(at(out, 1, y * ow + x) * 255.f + 0.5f);
+                        int b = (int)(at(out, 2, y * ow + x) * 255.f + 0.5f);
                         r = r < 0 ? 0 : (r > 255 ? 255 : r);
                         g = g < 0 ? 0 : (g > 255 ? 255 : g);
                         b = b < 0 ? 0 : (b > 255 ? 255 : b);
