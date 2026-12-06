@@ -28,7 +28,10 @@ object Settings {
         val key: String,
         val fallback: String = "",
         val spaceUrl: String = "",
-        val spaceToken: String = ""
+        val spaceToken: String = "",
+        val cloudUrl: String = "",
+        val cloudKey: String = "",
+        val appVersion: String = "v23"
     ) {
         fun usable(): Boolean = baseUrl.isNotBlank() && model.isNotBlank() && key.isNotBlank()
 
@@ -38,6 +41,9 @@ object Settings {
 
         /** The Space route is only offered when he has put one in: nothing is sent anywhere by default. */
         fun spaceUsable(): Boolean = spaceUrl.isNotBlank()
+
+        /** The cloud GPU step is off until he pastes a backend URL. */
+        fun cloudUsable(): Boolean = cloudUrl.isNotBlank()
     }
 
     fun load(c: Context): Config {
@@ -48,7 +54,10 @@ object Settings {
             p.getString("key", "") ?: "",
             p.getString("fallback", DEFAULT_FALLBACK) ?: DEFAULT_FALLBACK,
             p.getString("spaceUrl", "") ?: "",
-            p.getString("spaceToken", "") ?: ""
+            p.getString("spaceToken", "") ?: "",
+            p.getString("cloudUrl", "") ?: "",
+            p.getString("cloudKey", "") ?: "",
+            p.getString("appVersion", "v23") ?: "v23"
         )
     }
 
@@ -60,6 +69,9 @@ object Settings {
             .putString("fallback", cfg.fallback.trim())
             .putString("spaceUrl", cfg.spaceUrl.trim())
             .putString("spaceToken", cfg.spaceToken.trim())
+            .putString("cloudUrl", cfg.cloudUrl.trim())
+            .putString("cloudKey", cfg.cloudKey.trim())
+            .putString("appVersion", cfg.appVersion.trim())
             .apply()
     }
 }

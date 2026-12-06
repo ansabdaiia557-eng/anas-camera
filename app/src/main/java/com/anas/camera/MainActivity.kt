@@ -481,6 +481,21 @@ class MainActivity : ComponentActivity() {
         // failure here is a line on the card, not a dead photo: the classical path still runs.
         var modelBmp: Bitmap? = null
         var modelNote = ""
+        // The cloud GPU step, only when he has pasted a backend URL. Any failure is one line
+        // on the card and the local pipeline still writes the photo.
+        if (cfg.cloudUsable()) try {
+            ui.post { showProgress(6, "السيرفر بيشتغل") }
+            val up = CloudUpscale.run(src, cfg, "upscale", 4)
+            if (up != null) {
+                modelBmp = up.bmp
+                val secs = Math.round(up.ms / 100.0) / 10.0
+                modelNote = "السحابة: " + secs + " ث · " + up.model
+            } else {
+                modelNote = "السحابة اتخطت: " + CloudUpscale.lastReason
+            }
+        } catch (t: Throwable) {
+            modelNote = "السحابة اتخطت: " + (t.message ?: "فشل")
+        }
         if (modelEnabled) try {
             val out = SuperRes.run(assets, src, 30000L) { pct, label -> ui.post { showProgress(pct, label) } }
             if (out != null) {
@@ -617,6 +632,18 @@ class MainActivity : ComponentActivity() {
         fallback.setText(cfg.fallback)
         box.addView(TextView(this).apply { text = "الموديل البديل" })
         box.addView(fallback)
+        val cloud = EditText(this)
+        cloud.hint = "https://your-backend.example"
+        cloud.setText(cfg.cloudUrl)
+        cloud.inputType = InputType.TYPE_TEXT_VARIATION_URI
+        val cloudKey = EditText(this)
+        cloudKey.hint = "مفتاح السيرفر (اختياري)"
+        cloudKey.setText(cfg.cloudKey)
+        cloudKey.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        box.addView(TextView(this).apply { text = "سيرفر التكبير (GPU)" })
+        box.addView(cloud)
+        box.addView(TextView(this).apply { text = "مفتاح السيرفر" })
+        box.addView(cloudKey)
         val space = EditText(this)
         space.hint = "https://username-space.hf.space"
         space.setText(cfg.spaceUrl)
@@ -645,7 +672,10 @@ class MainActivity : ComponentActivity() {
                         key.text.toString(),
                         fallback.text.toString(),
                         space.text.toString(),
-                        spaceToken.text.toString()
+                        spaceToken.text.toString(),
+                        cloud.text.toString(),
+                        cloudKey.text.toString(),
+                        "v23"
                     )
                 )
                 toast(if (Settings.load(this).usable()) "المحلل متظبط" else "اتحفظ: المحلل مقفول")
