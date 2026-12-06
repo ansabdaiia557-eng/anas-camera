@@ -27,10 +27,6 @@ object Settings {
         val model: String,
         val key: String,
         val fallback: String = "",
-        val spaceUrl: String = "",
-        val spaceToken: String = "",
-        val cloudUrl: String = "",
-        val cloudKey: String = "",
         val appVersion: String = "v23"
     ) {
         fun usable(): Boolean = baseUrl.isNotBlank() && model.isNotBlank() && key.isNotBlank()
@@ -38,12 +34,6 @@ object Settings {
         /** Primary first, then the fallback, without duplicates and without blanks. */
         fun chain(): List<String> =
             listOf(model.trim(), fallback.trim()).filter { it.isNotEmpty() }.distinct()
-
-        /** The Space route is only offered when he has put one in: nothing is sent anywhere by default. */
-        fun spaceUsable(): Boolean = spaceUrl.isNotBlank()
-
-        /** The cloud GPU step is off until he pastes a backend URL. */
-        fun cloudUsable(): Boolean = cloudUrl.isNotBlank()
     }
 
     fun load(c: Context): Config {
@@ -53,10 +43,6 @@ object Settings {
             p.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL,
             p.getString("key", "") ?: "",
             p.getString("fallback", DEFAULT_FALLBACK) ?: DEFAULT_FALLBACK,
-            p.getString("spaceUrl", "") ?: "",
-            p.getString("spaceToken", "") ?: "",
-            p.getString("cloudUrl", "") ?: "",
-            p.getString("cloudKey", "") ?: "",
             p.getString("appVersion", "v23") ?: "v23"
         )
     }
@@ -67,10 +53,6 @@ object Settings {
             .putString("model", cfg.model.trim())
             .putString("key", cfg.key.trim())
             .putString("fallback", cfg.fallback.trim())
-            .putString("spaceUrl", cfg.spaceUrl.trim())
-            .putString("spaceToken", cfg.spaceToken.trim())
-            .putString("cloudUrl", cfg.cloudUrl.trim())
-            .putString("cloudKey", cfg.cloudKey.trim())
             .putString("appVersion", cfg.appVersion.trim())
             .apply()
     }

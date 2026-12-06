@@ -50,7 +50,7 @@ class MainActivity : ComponentActivity() {
     private val work = Executors.newSingleThreadExecutor()
     private val ui = Handler(Looper.getMainLooper())
 
-    private lateinit var root: FrameLayout
+    private lateinit var root: ZoomRoot
     private lateinit var previewView: PreviewView
     private lateinit var shutter: View
     private lateinit var thumb: ImageView
@@ -119,7 +119,7 @@ class MainActivity : ComponentActivity() {
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     private fun buildUi() {
-        root = FrameLayout(this)
+        root = ZoomRoot(this)
         root.setBackgroundColor(Color.BLACK)
 
         previewView = PreviewView(this)
@@ -136,7 +136,10 @@ class MainActivity : ComponentActivity() {
         zoomPill.background = rounded(0x40000000, dp(14), 0)
         zoomPill.setPadding(dp(10), dp(5), dp(10), dp(5))
         zoomPill.text = "×1"
-        zoomPill.visibility = View.GONE
+        zoomPill.visibility = View.VISIBLE
+        // The visible control: a tap steps 1x -> 2x -> 4x -> 1x. The pinch and the double tap
+        // are shortcuts on top of it, so zoom still works if a gesture ever gets eaten.
+        zoomPill.setOnClickListener { applyZoom(nextZoom()) }
         root.addView(
             zoomPill,
             FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
@@ -153,7 +156,12 @@ class MainActivity : ComponentActivity() {
             }
         })
         var lastTapAt = 0L
-        root.setOnTouchListener { _, e ->
+        // Fed from dispatchTouchEvent on the root layout, not from an OnTouchListener. A
+        // listener on a parent only runs after every child has declined the event, and
+        // returning false from it means the root never becomes the touch target, so the
+        // detector only ever saw ACTION_DOWN and the pinch could not work. This way the
+        // gesture arrives no matter which view is under his finger.
+        root.onGesture = { e ->
             pinch.onTouchEvent(e)
             if (e.actionMasked == MotionEvent.ACTION_DOWN) {
                 val now = System.currentTimeMillis()
@@ -164,7 +172,6 @@ class MainActivity : ComponentActivity() {
                     lastTapAt = now
                 }
             }
-            false
         }
 
         val top = LinearLayout(this)
@@ -258,13 +265,26 @@ class MainActivity : ComponentActivity() {
         setContentView(root)
     }
 
+    /** The camera's own ceiling, and never past 10x. */
+    private fun maxZoom(): Float =
+        (camera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 8f).coerceIn(1f, 10f)
+
+    /** 1x -> 2x -> 4x -> 1x, clamped to what this camera allows. */
+    private fun nextZoom(): Float {
+        val ceiling = maxZoom()
+        return when {
+            zoom < 1.5f -> minOf(2f, ceiling)
+            zoom < 3f -> minOf(4f, ceiling)
+            else -> 1f
+        }
+    }
+
     private fun applyZoom(z: Float) {
         val cam = camera
         // He asked for continuous zoom up to 10x. The camera's own ceiling is the hard limit;
         // the ratio is printed with one decimal so the pinch is visible while it happens.
-        val ceiling = cam?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 8f
-        val maxZoom = ceiling.coerceIn(1f, 10f)
-        zoom = z.coerceIn(1f, maxZoom)
+        val cap = maxZoom()
+        zoom = z.coerceIn(1f, cap)
         if (cam != null) {
             try {
                 cam.cameraControl.setZoomRatio(zoom)
@@ -273,7 +293,6 @@ class MainActivity : ComponentActivity() {
         }
         if (this::zoomPill.isInitialized) {
             zoomPill.text = "×" + (Math.round(zoom * 10) / 10f)
-            zoomPill.visibility = if (zoom > 1.02f) View.VISIBLE else View.GONE
         }
     }
 
@@ -482,21 +501,6 @@ class MainActivity : ComponentActivity() {
         // failure here is a line on the card, not a dead photo: the classical path still runs.
         var modelBmp: Bitmap? = null
         var modelNote = ""
-        // The cloud GPU step, only when he has pasted a backend URL. Any failure is one line
-        // on the card and the local pipeline still writes the photo.
-        if (cfg.cloudUsable()) try {
-            ui.post { showProgress(6, "السيرفر بيشتغل") }
-            val up = CloudUpscale.run(src, cfg, "upscale", 4)
-            if (up != null) {
-                modelBmp = up.bmp
-                val secs = Math.round(up.ms / 100.0) / 10.0
-                modelNote = "السحابة: " + secs + " ث · " + up.model
-            } else {
-                modelNote = "السحابة اتخطت: " + CloudUpscale.lastReason
-            }
-        } catch (t: Throwable) {
-            modelNote = "السحابة اتخطت: " + (t.message ?: "فشل")
-        }
         if (modelEnabled) try {
             val out = SuperRes.run(assets, src, 30000L) { pct, label -> ui.post { showProgress(pct, label) } }
             if (out != null) {
@@ -633,30 +637,6 @@ class MainActivity : ComponentActivity() {
         fallback.setText(cfg.fallback)
         box.addView(TextView(this).apply { text = "الموديل البديل" })
         box.addView(fallback)
-        val cloud = EditText(this)
-        cloud.hint = "https://your-backend.example"
-        cloud.setText(cfg.cloudUrl)
-        cloud.inputType = InputType.TYPE_TEXT_VARIATION_URI
-        val cloudKey = EditText(this)
-        cloudKey.hint = "مفتاح السيرفر (اختياري)"
-        cloudKey.setText(cfg.cloudKey)
-        cloudKey.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        box.addView(TextView(this).apply { text = "سيرفر التكبير (GPU)" })
-        box.addView(cloud)
-        box.addView(TextView(this).apply { text = "مفتاح السيرفر" })
-        box.addView(cloudKey)
-        val space = EditText(this)
-        space.hint = "https://username-space.hf.space"
-        space.setText(cfg.spaceUrl)
-        space.inputType = InputType.TYPE_TEXT_VARIATION_URI
-        val spaceToken = EditText(this)
-        spaceToken.hint = "توكن Hugging Face (اختياري)"
-        spaceToken.setText(cfg.spaceToken)
-        spaceToken.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        box.addView(TextView(this).apply { text = "سيرفر التكبير (Space)" })
-        box.addView(space)
-        box.addView(TextView(this).apply { text = "توكن Hugging Face" })
-        box.addView(spaceToken)
         box.addView(TextView(this).apply {
             text = "لو سيبتها فاضية، التطبيق شغال محلياً زي ما هو. المفتاح بيتحفظ على الجهاز بس."
             textSize = 12f
@@ -696,10 +676,6 @@ class MainActivity : ComponentActivity() {
                         model.text.toString(),
                         key.text.toString(),
                         fallback.text.toString(),
-                        space.text.toString(),
-                        spaceToken.text.toString(),
-                        cloud.text.toString(),
-                        cloudKey.text.toString(),
                         "v23"
                     )
                 )
@@ -826,6 +802,23 @@ class MainActivity : ComponentActivity() {
             FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 gravity = Gravity.BOTTOM
                 bottomMargin = dp(34)
+            }
+        )
+
+        // The ratio, on screen and tappable: pinch and double tap are shortcuts, this is the
+        // control that works even if a gesture does not.
+        val ratio = pill("×1")
+        ratio.setTextColor(Color.WHITE)
+        ratio.background = rounded(0x22FFFFFF, dp(16), 0x66FFFFFF)
+        ratio.setPadding(dp(14), dp(8), dp(14), dp(8))
+        ratio.setOnClickListener { cmp.cycleZoom() }
+        cmp.onZoom = { z -> ratio.text = "×" + (Math.round(z * 10) / 10f) }
+        layer.addView(
+            ratio,
+            FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                gravity = Gravity.BOTTOM or Gravity.END
+                rightMargin = dp(20)
+                bottomMargin = dp(96)
             }
         )
 

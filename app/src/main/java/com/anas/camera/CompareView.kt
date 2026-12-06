@@ -31,6 +31,9 @@ class CompareView(context: Context) : View(context) {
     private var pinching = false
     private var lastTapAt = 0L
 
+    /** Told the ratio whenever it changes, so the card can show a control that matches it. */
+    var onZoom: ((Float) -> Unit)? = null
+
     private val img = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
     private val seam = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xFFFFFFFF.toInt()
@@ -66,6 +69,7 @@ class CompareView(context: Context) : View(context) {
                 panY -= fy * (r - 1f)
                 zoom = next
                 clampPan()
+                onZoom?.invoke(zoom)
                 invalidate()
             }
             return true
@@ -84,6 +88,23 @@ class CompareView(context: Context) : View(context) {
         zoom = 1f
         panX = 0f
         panY = 0f
+        onZoom?.invoke(zoom)
+        invalidate()
+    }
+
+    /** 1x -> 2.5x -> 5x -> 1x: the control he can tap, for when a pinch is not obvious. */
+    fun cycleZoom() {
+        zoom = when {
+            zoom < 1.5f -> 2.5f
+            zoom < 3.5f -> 5f
+            else -> 1f
+        }
+        if (zoom <= 1.02f) {
+            panX = 0f
+            panY = 0f
+        }
+        clampPan()
+        onZoom?.invoke(zoom)
         invalidate()
     }
 
@@ -142,7 +163,17 @@ class CompareView(context: Context) : View(context) {
         }
     }
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
+    /**
+     * Every touch lands here first, before any sibling or child can take it. This used to hang
+     * off onTouchEvent, which only fires once this view is the touch target, so anything laid
+     * over the picture could kill the gesture with no sign why.
+     */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        handleTouch(ev)
+        return true
+    }
+
+    private fun handleTouch(event: MotionEvent): Boolean {
         if (width <= 0) return false
         scaler.onTouchEvent(event)
 
@@ -160,6 +191,7 @@ class CompareView(context: Context) : View(context) {
                         panY = 0f
                     }
                     clampPan()
+                    onZoom?.invoke(zoom)
                     invalidate()
                     lastTapAt = 0L
                 } else {
