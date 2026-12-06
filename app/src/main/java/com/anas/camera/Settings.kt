@@ -28,8 +28,8 @@ object Settings {
         val key: String,
         val fallback: String = "",
         val appVersion: String = "v23",
-        /** The big restoration network. Off until he turns it on: it is minutes, not seconds. */
-        val modelOn: Boolean = false,
+        /** The bundled networks. On from the first photo: they are in the APK to be used. */
+        val modelOn: Boolean = true,
         /** "auto" picks from the scene; anything else is a model id from SuperRes.MODELS. */
         val modelId: String = "auto"
     ) {
@@ -40,15 +40,25 @@ object Settings {
             listOf(model.trim(), fallback.trim()).filter { it.isNotEmpty() }.distinct()
     }
 
+    /**
+     * The switch used to default to off, and an install that saved settings once carries that
+     * old off with it. This turns it on one time, on every install, so the bundled networks
+     * actually run on the first photo; after that the switch is his and nothing touches it.
+     */
+    private const val MIGRATION = "modelOnDefault2"
+
     fun load(c: Context): Config {
         val p = c.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+        if (!p.getBoolean(MIGRATION, false)) {
+            p.edit().putBoolean("modelOn", true).putBoolean(MIGRATION, true).apply()
+        }
         return Config(
             p.getString("baseUrl", DEFAULT_BASE) ?: DEFAULT_BASE,
             p.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL,
             p.getString("key", "") ?: "",
             p.getString("fallback", DEFAULT_FALLBACK) ?: DEFAULT_FALLBACK,
             p.getString("appVersion", "v23") ?: "v23",
-            p.getBoolean("modelOn", false),
+            p.getBoolean("modelOn", true),
             p.getString("modelId", "auto") ?: "auto"
         )
     }

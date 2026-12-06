@@ -526,8 +526,17 @@ class MainActivity : ComponentActivity() {
                 modelBmp = out.bmp
                 val secs = Math.round(out.ms / 100.0) / 10.0
                 val mp = Math.round(out.proxyW.toLong() * out.proxyH / 1000.0) / 1000.0
-                modelNote = "النموذج " + mdl.id + ": " + secs + " ث · " + mp + " ميجابكسل · " + out.tiles + " بلاطة" +
-                    " · " + (if (SrEngine.gpu()) "GPU" else "CPU")
+                // What ran, how long it took, and whether the time budget stopped it short.
+                // A reduced frame is upscaled back to full size, so the card has to say that
+                // instead of letting a partly-enhanced photo pass as a full one.
+                val cut = out.proxyW < src.width
+                val cutLine = if (cut) {
+                    " · الوقت وقف قبل آخر الصورة: اشتغل على " +
+                        (Math.round(out.proxyW.toLong() * out.proxyH / 1000.0) / 1000.0) + " ميجابكسل بدل " +
+                        (Math.round(src.width.toLong() * src.height / 1000.0) / 1000.0)
+                } else ""
+                modelNote = mdl.label + ": " + secs + " ث · " + mp + " ميجابكسل · " + out.tiles + " بلاطة" +
+                    " · " + (if (SrEngine.gpu()) "GPU" else "CPU") + cutLine
                 // The only honest source for this number is his own phone: record what it took
                 Settings.saveModelMs(this, out.ms)
             } else {
