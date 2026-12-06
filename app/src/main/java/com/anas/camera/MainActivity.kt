@@ -466,7 +466,7 @@ class MainActivity : ComponentActivity() {
             }
             src = half
             try {
-                Enhance.run(half, false) { pct, label -> ui.post { showProgress(pct, label) } }
+                Enhance.run(half, false, { pct, label -> ui.post { showProgress(pct, label) } }, null)
             } catch (t: Throwable) {
                 fail("المعالجة فشلت")
                 return
