@@ -72,12 +72,10 @@ class MainActivity : ComponentActivity() {
     private var lens = CameraSelector.LENS_FACING_BACK
     private var flash = false
     private var upscale = false
-    // The bundled super-resolution model is off in this build. It was measured against the
-    // classical pipeline on his own room photo and it lost: it softened the frame by 15 to 16
-    // percent and lifted the dark areas by nothing, and mixing it in pulled the classical
-    // result down. The code and the weights stay in the repo (models/) so the measurement is
-    // repeatable and the decision is one line away, but nothing that makes his photos worse
-    // goes on his phone. See docs/regression.md.
+    // Eight networks are bundled and the settings screen picks between them. The switch for
+    // the big one is still off on a fresh install: it costs a measured tens of seconds on this
+    // phone class, so it is his choice to turn on, not something that happens behind his back.
+    // Whatever he picks, a failure is a line on the card and the classical pipeline still runs.
     private var busy = false
 
     private var lastBefore: Bitmap? = null
