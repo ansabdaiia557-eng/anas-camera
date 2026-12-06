@@ -20,6 +20,7 @@ import android.text.InputType
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -660,6 +661,30 @@ class MainActivity : ComponentActivity() {
             text = "لو سيبتها فاضية، التطبيق شغال محلياً زي ما هو. المفتاح بيتحفظ على الجهاز بس."
             textSize = 12f
         })
+        // separate from the photo flow on purpose: a benchmark run never saves or edits a photo
+        val benchBtn = Button(this)
+        benchBtn.text = "قياس سرعة المعالجة على الجهاز"
+        benchBtn.setOnClickListener {
+            benchBtn.isEnabled = false
+            benchBtn.text = "بيشتغل..."
+            Thread {
+                val r = try {
+                    Bench.run(this, 3000, 4000).text
+                } catch (t: Throwable) {
+                    "فشل القياس: " + (t.message ?: "خطأ")
+                }
+                runOnUiThread {
+                    benchBtn.isEnabled = true
+                    benchBtn.text = "قياس سرعة المعالجة على الجهاز"
+                    AlertDialog.Builder(this)
+                        .setTitle("نتيجة القياس")
+                        .setMessage(r)
+                        .setPositiveButton("تم", null)
+                        .show()
+                }
+            }.start()
+        }
+        box.addView(benchBtn)
         AlertDialog.Builder(this)
             .setTitle("المحلل")
             .setView(box)
