@@ -28,11 +28,13 @@ jobs:
       - name: Fetch ncnn
         run: |
           set -e
-          curl -sSL -o /tmp/ncnn.zip https://github.com/Tencent/ncnn/releases/download/20261020/ncnn-20261020-android-vulkan.zip
+          curl -sSL -o /tmp/ncnn.zip https://github.com/Tencent/ncnn/releases/download/20261020/ncnn-20261020-android-vulkan-shared.zip
           unzip -q /tmp/ncnn.zip -d /tmp/ncnn
           mkdir -p app/src/main/cpp/ncnn
-          cp -r /tmp/ncnn/ncnn-20261020-android-vulkan/arm64-v8a/. app/src/main/cpp/ncnn/
-          ls app/src/main/cpp/ncnn/lib/cmake/ncnn
+          cp -r /tmp/ncnn/ncnn-20261020-android-vulkan-shared/arm64-v8a/. app/src/main/cpp/ncnn/
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          cp app/src/main/cpp/ncnn/lib/*.so app/src/main/jniLibs/arm64-v8a/
+          ls app/src/main/cpp/ncnn/lib/cmake/ncnn app/src/main/jniLibs/arm64-v8a
       - name: Build release APK
         env:
           VERSION_CODE: ${{ github.run_number }}
