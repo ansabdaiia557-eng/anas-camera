@@ -654,6 +654,10 @@ class MainActivity : ComponentActivity() {
             .show()
     }
 
+    /** The model name without its vendor path, for the card. */
+    private fun shortModel(m: String): String =
+        m.substringAfterLast('/').replace("-instruct", "")
+
     private fun fail(msg: String) {
         ui.post {
             busy = false
