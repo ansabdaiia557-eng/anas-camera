@@ -9,4 +9,4 @@ set(ncnn_DIR ${CMAKE_SOURCE_DIR}/ncnn/lib/cmake/ncnn)
 find_package(ncnn REQUIRED)
 
 add_library(sr SHARED sr.cpp)
-target_link_libraries(sr ncnn jnigraphics android log)
+target_link_libraries(sr ncnn jnigraphics android log vulkan)

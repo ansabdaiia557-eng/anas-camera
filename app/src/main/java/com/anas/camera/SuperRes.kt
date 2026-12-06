@@ -46,7 +46,9 @@ object SuperRes {
 
         // One tile, twice. The first pays for paging the weights in; the second is the
         // steady state we can actually budget against.
-        val cal = minOf(96, src.width, src.height)
+        // Calibrate at the size the real work runs at. The old 96 was cheaper to measure and
+        // then every estimate was low by (128/96)^2 = 1.78x, so a 30 s budget ran for 53 s.
+        val cal = minOf(TILE, src.width, src.height)
         var calMs = 0L
         for (round in 0 until 2) {
             var crop: Bitmap? = null
@@ -206,6 +208,10 @@ object SrEngine {
 
     fun reason(): String = why
 
+    /** True when the network is running on the GPU. His phone prints which one it used. */
+    fun gpu(): Boolean = try { nativeGpu() } catch (t: Throwable) { false }
+
     external fun nativeLoad(am: AssetManager): Int
     external fun nativeTile(inBmp: Bitmap, outBmp: Bitmap): Boolean
+    external fun nativeGpu(): Boolean
 }

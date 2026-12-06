@@ -507,7 +507,8 @@ class MainActivity : ComponentActivity() {
                 modelBmp = out.bmp
                 val secs = Math.round(out.ms / 100.0) / 10.0
                 val mp = Math.round(out.proxyW.toLong() * out.proxyH / 1000.0) / 1000.0
-                modelNote = "النموذج: " + secs + " ث · " + mp + " ميجابكسل · " + out.tiles + " بلاطة"
+                modelNote = "النموذج: " + secs + " ث · " + mp + " ميجابكسل · " + out.tiles + " بلاطة" +
+                    " · " + (if (SrEngine.gpu()) "GPU" else "CPU")
                 // The only honest source for this number is his own phone: record what it took
                 Settings.saveModelMs(this, out.ms)
             } else {

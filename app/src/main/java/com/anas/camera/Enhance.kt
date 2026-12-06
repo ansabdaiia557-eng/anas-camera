@@ -85,7 +85,12 @@ class Measure(
  * Faces and skin get less sharpening, less saturation push and a gentler denoise, so a
  * portrait does not come out with crunchy pores and orange cheeks.
  */
-private class Protect(private val boxes: FloatArray, private val count: Int) {
+private class Protect(
+    private val boxes: FloatArray,
+    private val count: Int,
+    val skinMul: Float = 1f,
+    val faces: Int = 0
+) {
 
     fun at(x: Int, y: Int, cbv: Int, crv: Int, yv: Int): Float {
         var p = 0f
@@ -107,6 +112,7 @@ private class Protect(private val boxes: FloatArray, private val count: Int) {
             val d2 = dcb * dcb + dcr * dcr
             if (d2 < 1f) s = (1f - d2) * 0.6f
         }
+        s *= skinMul
         return if (s > p) s else p
     }
 }
@@ -550,14 +556,47 @@ object Enhance {
         return m
     }
 
+    /**
+     * A colour that covers a quarter of the frame is the wall, not a person.
+     *
+     * The skin test is colour only, so a beige wall under warm light lands inside it: on his
+     * own photo a wall with no face in it scored 89%. Coverage is the honest discriminator
+     * that needs no model: skin in a real photo is a minority of the pixels.
+     */
+    private fun skinMul(pix: IntArray, w: Int, h: Int): Float {
+        val n = w * h
+        val step = (n / 4000).coerceAtLeast(1)
+        var hit = 0
+        var seen = 0
+        var i = 0
+        while (i < n) {
+            val c = pix[i]
+            val r = (c ushr 16) and 0xFF
+            val g = (c ushr 8) and 0xFF
+            val b = c and 0xFF
+            val l = (r * 77 + g * 150 + b * 29) shr 8
+            if (l in 45..250) {
+                val cbv = 128 + ((b - l) * 564) / 1000
+                val crv = 128 + ((r - l) * 713) / 1000
+                val dcb = (cbv - 105) / 24f
+                val dcr = (crv - 155) / 24f
+                if (dcb * dcb + dcr * dcr < 1f) hit++
+            }
+            seen++
+            i += step
+        }
+        if (seen == 0) return 1f
+        return if (hit.toFloat() / seen > 0.25f) 0f else 1f
+    }
+
     private fun findFaces(pix: IntArray, w: Int, h: Int): Protect {
         val tw = 480
-        if (w < 200 || h < 200) return Protect(FloatArray(0), 0)
+        if (w < 200 || h < 200) return Protect(FloatArray(0), 0, skinMul(pix, w, h), 0)
         var fw = (w * (tw.toFloat() / w)).toInt()
         var fh = (h * (tw.toFloat() / w)).toInt()
         if (fw > w) fw = w
         if (fh > h) fh = h
-        if (fw < 64 || fh < 64) return Protect(FloatArray(0), 0)
+        if (fw < 64 || fh < 64) return Protect(FloatArray(0), 0, skinMul(pix, w, h), 0)
         if (fw % 2 != 0) fw -= 1
         if (fh % 2 != 0) fh -= 1
         val sx = w.toFloat() / fw
@@ -581,7 +620,7 @@ object Enhance {
         } finally {
             bmp?.recycle()
         }
-        val face565 = r565 ?: return Protect(FloatArray(0), 0)
+        val face565 = r565 ?: return Protect(FloatArray(0), 0, skinMul(pix, w, h), 0)
         val found = try {
             val det = FaceDetector(fw, fh, 6)
             val faces = arrayOfNulls<FaceDetector.Face>(6)
@@ -608,14 +647,14 @@ object Enhance {
                 }
                 if (k == 0) 0 else {
                     face565.recycle()
-                    return Protect(out.copyOf(k * 4), k)
+                    return Protect(out.copyOf(k * 4), k, skinMul(pix, w, h), k)
                 }
             }
         } catch (e: Throwable) {
             0
         }
         try { face565.recycle() } catch (e: Throwable) {}
-        return Protect(FloatArray(0), 0)
+        return Protect(FloatArray(0), 0, skinMul(pix, w, h), 0)
     }
 
     // ------------------------------------------------------- 2 + 3. denoise, artifacts
@@ -1233,6 +1272,7 @@ object Enhance {
      * analyst model is for, and the UI says so.
      */
     private fun classify(y: ShortArray, cb: ShortArray, cr: ShortArray, w: Int, h: Int, prot: Protect): String {
+        val faces = prot.faces
         val n = w * h
         var sky = 0
         var veg = 0
@@ -1256,7 +1296,9 @@ object Enhance {
         }
         if (skin > n / 400) {
             if (sb.isNotEmpty()) sb.append(" · ")
-            sb.append("بشرة/وجوه ").append(skin * 100 / n).append("%")
+            // only call it a face when a face was actually found: a colour test alone
+            // scored a bare wall as 89% skin in v28
+            sb.append(if (faces > 0) "بشرة/وجوه " else "لون بشرة ").append(skin * 100 / n).append("%")
         }
         if (sb.isEmpty()) sb.append("مفيش مناطق معروفة")
         return "التصنيف المحلي: " + sb
