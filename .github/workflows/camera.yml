@@ -70,12 +70,36 @@ jobs:
           unzip -t AnasCamera.apk > /dev/null
           sha256sum AnasCamera.apk | tee AnasCamera.apk.sha256
           echo "--- v1, v2 and v3 all true; this is the file that ships ---"
+      # The same app without the two 33 MB networks that never won a comparison. Same package,
+      # same key, same version code, so it installs over either build. It exists because a
+      # 137 MB APK will not install on a phone that is short of space, and that is a worse
+      # failure than not having two of the eight networks.
+      - name: Build and sign the small APK
+        run: |
+          set -e
+          cp AnasCamera.apk AnasCamera-lite.apk
+          zip -q -d AnasCamera-lite.apk \
+            assets/models/nomos8k.bin assets/models/nomos8k.param \
+            assets/models/sourcebook.bin assets/models/sourcebook.param
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/zipalign" -p -f 4 AnasCamera-lite.apk AnasCamera-lite.aligned.apk
+          "$BT/apksigner" sign --ks anas-camera.keystore --ks-pass pass:deviceagent \
+            --key-pass pass:deviceagent --ks-key-alias deviceagent \
+            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+            --out AnasCamera-lite.signed.apk AnasCamera-lite.aligned.apk
+          mv AnasCamera-lite.signed.apk AnasCamera-lite.apk
+          rm -f AnasCamera-lite.aligned.apk
+          "$BT/apksigner" verify AnasCamera-lite.apk
+          ls -l AnasCamera.apk AnasCamera-lite.apk
+          sha256sum AnasCamera-lite.apk | tee AnasCamera-lite.apk.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: AnasCamera
           path: |
             AnasCamera.apk
             AnasCamera.apk.sha256
+            AnasCamera-lite.apk
+            AnasCamera-lite.apk.sha256
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
@@ -84,4 +108,6 @@ jobs:
           files: |
             AnasCamera.apk
             AnasCamera.apk.sha256
+            AnasCamera-lite.apk
+            AnasCamera-lite.apk.sha256
           target_commitish: ${{ github.sha }}

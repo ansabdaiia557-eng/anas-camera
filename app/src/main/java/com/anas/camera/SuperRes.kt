@@ -58,6 +58,23 @@ object SuperRes {
     fun byId(id: String): Model? = MODELS.firstOrNull { it.id == id }
 
     /**
+     * The networks that are actually inside this APK. The full build ships all eight; the small
+     * build ships the six that ever won a comparison, and this is what keeps the menu honest
+     * instead of offering a model whose file is not there.
+     */
+    fun available(am: AssetManager): List<Model> = MODELS.filter { has(am, it.param) && has(am, it.bin) }
+
+    private fun has(am: AssetManager, path: String): Boolean = try {
+        am.open(path, AssetManager.ACCESS_STREAMING).close()
+        true
+    } catch (t: Throwable) {
+        false
+    }
+
+    /** A saved choice that this build does not carry falls back to the automatic pick. */
+    fun byId(am: AssetManager, id: String): Model? = byId(id)?.takeIf { has(am, it.bin) }
+
+    /**
      * The working frame a deliberate restore may use: as many pixels as the result can hold at
      * this model's scale, so a 4x network works on 0.5 MP and a 2x network on 2 MP, and both
      * come back as an 8 MP picture.
@@ -83,7 +100,13 @@ object SuperRes {
      * x4plus stays as the deliberate restore, not the default: it needs about twenty minutes
      * on this phone to work at a useful size.
      */
-    fun pick(scene: String?): Model = byId("cugan2x") ?: MODELS[0]
+    fun pick(am: AssetManager, scene: String?): Model {
+        val list = available(am)
+        return list.firstOrNull { it.id == "cugan2x" }
+            ?: list.firstOrNull { it.id == "realesrgan-x4plus" }
+            ?: list.firstOrNull()
+            ?: MODELS[0]
+    }
     private const val PAD = 12
 
     /** The biggest result the phone is asked to hold: 8 MP of bitmap plus the pipeline's arrays. */

@@ -523,8 +523,8 @@ class MainActivity : ComponentActivity() {
         var modelAtFull = false
         if (cfg.modelOn) try {
             val auto = cfg.modelId == "auto" || cfg.modelId.isEmpty()
-            val mdl = if (auto) SuperRes.pick(plan?.scene)
-            else SuperRes.byId(cfg.modelId) ?: SuperRes.pick(plan?.scene)
+            val mdl = if (auto) SuperRes.pick(assets, plan?.scene)
+            else SuperRes.byId(assets, cfg.modelId) ?: SuperRes.pick(assets, plan?.scene)
             val probe = Settings.probeMs(this, mdl.id)
             // Automatic is the camera path and gets the short budget. A model he picked by hand
             // is the deliberate restore, and it gets the biggest working frame the result can
@@ -721,7 +721,7 @@ class MainActivity : ComponentActivity() {
             labels.add(labelFor("auto") + " · كاميرا ~" + (CAMERA_BUDGET_MS / 1000) + " ث")
             // A model picked by hand runs as a deliberate restore, so the menu says what it
             // will cost on this phone, from its own probe, before he starts it.
-            SuperRes.MODELS.forEach {
+            SuperRes.available(assets).forEach {
                 val p = Settings.probeMs(this, it.id)
                 val est = if (p <= 0L) "لسه ما اتقاسش"
                 else {
@@ -733,7 +733,7 @@ class MainActivity : ComponentActivity() {
             AlertDialog.Builder(this)
                 .setTitle("اختار الموديل")
                 .setItems(labels.toTypedArray()) { _, which ->
-                    chosenId = if (which == 0) "auto" else SuperRes.MODELS[which - 1].id
+                    chosenId = if (which == 0) "auto" else SuperRes.available(assets)[which - 1].id
                     Settings.saveModelId(this, chosenId)
                     modelBtn.text = "الموديل: " + labels[which]
                 }
