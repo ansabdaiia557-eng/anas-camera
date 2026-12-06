@@ -35,3 +35,22 @@ retry, then the per-type sweep.
 Public Space now (free, no account, no card, shared queue, slow), own Space once his Hugging
 Face account is older than 30 days (his own quota, no strangers), local path always as the
 fallback. The photo leaves the phone only on an explicit tap and the app says where it goes.
+
+## Public Spaces tested, all dead (6 Dec 2026)
+
+| Space | result |
+| --- | --- |
+| hockman/real-esrgan-upscaler | upload and job accepted, `event: error` in 0.7 s |
+| ok25020/Real-ESRGAN-Restoration | upload and job accepted, `event: error` in 1.9 s |
+| guetlzy/Real-ESRGAN-Demo | upload and job accepted, no result in 110 s, twice |
+
+So no public Space is usable as the app's backend today.
+
+## Modal is the route that works
+
+Starter plan: $0, $30 of free compute per month, no credit card, serverless GPU with an HTTPS
+endpoint per app, scales to zero when idle. `server/modal_app.py` in this repo deploys the
+whole thing with `modal deploy server/modal_app.py`; the phone posts a JPEG and gets a PNG.
+
+Needs one thing from Anas: a Modal account. Then the token comes through a vault link, never
+chat, and the per-type sweep runs against the real endpoint.
