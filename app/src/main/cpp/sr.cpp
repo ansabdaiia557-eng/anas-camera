@@ -68,13 +68,15 @@ static bool runTile(const ncnn::Mat& in, int w, int h, void* op, size_t stride) 
         return false;
     }
     const int s = g_scale;
-    // where the real tile starts inside what the model returned
-    const int ox = (g_kind == KIND_CUGAN) ? CUGAN_PAD * s : 0;
-    const int oy = ox;
-    if (out.w < ox + w * s || out.h < oy + h * s) {
-        LOGE("model returned %d x %d, needed %d x %d", out.w, out.h, ox + w * s, oy + h * s);
+    // Where the real tile sits inside what the model returned. The models trim their own
+    // border and how much they trim differs (RealCUGAN takes five pixels a side on top of the
+    // nineteen we pad), so the crop is centred on the actual output rather than assumed.
+    if (out.w < w * s || out.h < h * s) {
+        LOGE("model returned %d x %d, needed at least %d x %d", out.w, out.h, w * s, h * s);
         return false;
     }
+    const int ox = (out.w - w * s) / 2;
+    const int oy = (out.h - h * s) / 2;
     for (int y = 0; y < h * s; y++) {
         uint32_t* row = (uint32_t*)((uint8_t*)op + (size_t)y * stride);
         const int sy = oy + y;

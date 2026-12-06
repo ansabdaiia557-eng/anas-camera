@@ -78,6 +78,9 @@ class MainActivity : ComponentActivity() {
     // Whatever he picks, a failure is a line on the card and the classical pipeline still runs.
     private var busy = false
 
+    /** The camera path's time budget. A deliberate restore gets its own, from the probe. */
+    private val CAMERA_BUDGET_MS = 12_000L
+
     private var lastBefore: Bitmap? = null
     private var lastAfter: Bitmap? = null
     private var lastNotes: List<String> = emptyList()
@@ -512,32 +515,38 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // The model first. It measures one tile on this phone, decides how much of the frame
-        // fits the time budget, and comes back at full size as a guide for the pipeline. Any
-        // failure here is a line on the card, not a dead photo: the classical path still runs.
+        // The model first. Its own measured tile on this phone decides how much of the frame it
+        // can afford, and its output keeps its own scale. Any failure here is a line on the
+        // card, not a dead photo: the classical path still runs.
         var modelBmp: Bitmap? = null
         var modelNote = ""
+        var modelAtFull = false
         if (cfg.modelOn) try {
-            val mdl = if (cfg.modelId == "auto" || cfg.modelId.isEmpty())
-                SuperRes.pick(plan?.scene)
+            val auto = cfg.modelId == "auto" || cfg.modelId.isEmpty()
+            val mdl = if (auto) SuperRes.pick(plan?.scene)
             else SuperRes.byId(cfg.modelId) ?: SuperRes.pick(plan?.scene)
-            val out = SuperRes.run(assets, src, 30000L, mdl) { pct, label -> ui.post { showProgress(pct, label) } }
+            val probe = Settings.probeMs(this, mdl.id)
+            // Automatic is the camera path and gets the short budget. A model he picked by hand
+            // is the deliberate restore, and it gets the biggest working frame the result can
+            // hold, with its estimated minutes printed in the settings screen beforehand.
+            val budget = if (auto) CAMERA_BUDGET_MS else SuperRes.restoreBudgetMs(probe, mdl.scale)
+            val out = SuperRes.run(assets, src, budget, mdl, probe) { pct, label ->
+                ui.post { showProgress(pct, label) }
+            }
             if (out != null) {
+                // The first run of a model on this phone is the measurement everything else uses
+                if (probe <= 0L) Settings.saveProbeMs(this, mdl.id, out.calMs)
                 modelBmp = out.bmp
+                modelAtFull = out.atFull
                 val secs = Math.round(out.ms / 100.0) / 10.0
                 val mp = Math.round(out.proxyW.toLong() * out.proxyH / 1000.0) / 1000.0
-                // What ran, how long it took, and whether the time budget stopped it short.
-                // A reduced frame is upscaled back to full size, so the card has to say that
-                // instead of letting a partly-enhanced photo pass as a full one.
-                val cut = out.proxyW < src.width
-                val cutLine = if (cut) {
-                    " · الوقت وقف قبل آخر الصورة: اشتغل على " +
-                        (Math.round(out.proxyW.toLong() * out.proxyH / 1000.0) / 1000.0) + " ميجابكسل بدل " +
-                        (Math.round(src.width.toLong() * src.height / 1000.0) / 1000.0)
-                } else ""
-                modelNote = mdl.label + ": " + secs + " ث · " + mp + " ميجابكسل · " + out.tiles + " بلاطة" +
-                    " · " + (if (SrEngine.gpu()) "GPU" else "CPU") + cutLine
-                // The only honest source for this number is his own phone: record what it took
+                val srcMp = Math.round(src.width.toLong() * src.height / 1000.0) / 1000.0
+                // The card says what actually ran: the whole frame, or a working frame whose
+                // detail was carried into the full picture.
+                val where = if (out.atFull) "الصورة كلها"
+                else "اشتغل على " + mp + " ميجابكسل من " + srcMp + " ودخلت تفاصيله على الكل"
+                modelNote = mdl.label + ": " + secs + " ث · " + where +
+                    " · " + (if (SrEngine.gpu()) "GPU" else "CPU")
                 Settings.saveModelMs(this, out.ms)
             } else {
                 modelNote = "النموذج اتخطى: " + SuperRes.lastReason
@@ -550,7 +559,22 @@ class MainActivity : ComponentActivity() {
         val mBmp = modelBmp
 
         val result: EnhanceResult? = try {
-            Enhance.run(src, upscale, { pct, label -> ui.post { showProgress(pct, label) } }, mBmp, plan)
+            if (modelAtFull && mBmp != null) {
+                // The network ran at the frame's own resolution, so its output is the picture and
+                // the classical stages run on that, at that scale, instead of being blended away.
+                Enhance.run(mBmp, false, { pct, label -> ui.post { showProgress(pct, label) } }, null, plan)
+            } else {
+                val guide = when {
+                    mBmp == null -> null
+                    mBmp.width == src.width && mBmp.height == src.height -> mBmp
+                    else -> try {
+                        Bitmap.createScaledBitmap(mBmp, src.width, src.height, true)
+                    } catch (t: Throwable) {
+                        null
+                    }
+                }
+                Enhance.run(src, upscale, { pct, label -> ui.post { showProgress(pct, label) } }, guide, plan)
+            }
         } catch (oom: OutOfMemoryError) {
             // a 12 MP photo is a lot of memory on a busy phone: drop to half size and go again.
             // The model's guide frame goes first, it is the biggest thing still held.
@@ -694,8 +718,18 @@ class MainActivity : ComponentActivity() {
         modelBtn.text = "الموديل: " + labelFor(chosenId)
         modelBtn.setOnClickListener {
             val labels = ArrayList<String>()
-            labels.add(labelFor("auto"))
-            SuperRes.MODELS.forEach { labels.add(it.label) }
+            labels.add(labelFor("auto") + " · كاميرا ~" + (CAMERA_BUDGET_MS / 1000) + " ث")
+            // A model picked by hand runs as a deliberate restore, so the menu says what it
+            // will cost on this phone, from its own probe, before he starts it.
+            SuperRes.MODELS.forEach {
+                val p = Settings.probeMs(this, it.id)
+                val est = if (p <= 0L) "لسه ما اتقاسش"
+                else {
+                    val ms = SuperRes.restoreBudgetMs(p, it.scale)
+                    if (ms < 60000) "~" + Math.round(ms / 1000.0) + " ث" else "~" + Math.round(ms / 60000.0) + " د"
+                }
+                labels.add(it.label + " · استعادة " + est)
+            }
             AlertDialog.Builder(this)
                 .setTitle("اختار الموديل")
                 .setItems(labels.toTypedArray()) { _, which ->

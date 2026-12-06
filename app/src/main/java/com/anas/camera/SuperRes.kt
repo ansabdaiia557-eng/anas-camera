@@ -58,30 +58,61 @@ object SuperRes {
     fun byId(id: String): Model? = MODELS.firstOrNull { it.id == id }
 
     /**
-     * The automatic pick, and it only claims what was measured: x4plus is the only network
-     * that raised detail on his photos without raising the noise, and on a page RealCUGAN is
-     * the one that keeps the paper white. Everything else is a manual choice.
+     * The working frame a deliberate restore may use: as many pixels as the result can hold at
+     * this model's scale, so a 4x network works on 0.5 MP and a 2x network on 2 MP, and both
+     * come back as an 8 MP picture.
      */
-    fun pick(scene: String?): Model {
-        val base = byId("realesrgan-x4plus")!!
-        return if (scene == Scene.DOCUMENT) byId("cugan2x") ?: base else base
+    fun restoreTiles(scale: Int): Int =
+        (MAX_OUT / (scale.toLong() * scale) / (TILE.toLong() * TILE)).toInt().coerceAtLeast(1)
+
+    /** How long that restore will take on this phone, from its own measured tile. Capped at 20 min. */
+    fun restoreBudgetMs(probeMs: Long, scale: Int): Long {
+        val cap = 20 * 60 * 1000L
+        if (probeMs <= 0L) return cap
+        return minOf((restoreTiles(scale) / 0.8 * probeMs).toLong(), cap)
     }
+
+    /**
+     * The automatic pick, and it only claims what was measured on his own two photos.
+     *
+     * RealCUGAN 2x is the default because it is the cheapest network that still puts detail
+     * back: on his night photo its detail added to the full frame measured 2.37 against 2.14
+     * for the frame as it came, and on his wall 2.70 against 2.04, which is as good as the
+     * 33 MB network manages while costing roughly a thirtieth of the time. v3gen and v3anime
+     * are cheaper still and added nothing measurable, and SRMD's extra energy was noise.
+     * x4plus stays as the deliberate restore, not the default: it needs about twenty minutes
+     * on this phone to work at a useful size.
+     */
+    fun pick(scene: String?): Model = byId("cugan2x") ?: MODELS[0]
     private const val PAD = 12
 
+    /** The biggest result the phone is asked to hold: 8 MP of bitmap plus the pipeline's arrays. */
+    private const val MAX_OUT = 8_000_000L
+
     class Out(
+        /** The network's own output, at its own scale. Never scaled back to the source size. */
         val bmp: Bitmap,
         val ms: Long,
         val proxyW: Int,
         val proxyH: Int,
         val tiles: Int,
-        val calMs: Long
+        val calMs: Long,
+        /** True when the network ran at the frame's own resolution, so its output is the picture. */
+        val atFull: Boolean
     )
 
     @Volatile
     var lastReason: String = ""
         private set
 
-    fun run(am: AssetManager, src: Bitmap, budgetMs: Long, model: Model, onProgress: (Int, String) -> Unit): Out? {
+    fun run(
+        am: AssetManager,
+        src: Bitmap,
+        budgetMs: Long,
+        model: Model,
+        probeMs: Long = 0L,
+        onProgress: (Int, String) -> Unit
+    ): Out? {
         lastReason = ""
         if (!SrEngine.ensure(am, model)) {
             lastReason = "المحرك مش محمّل (" + SrEngine.reason() + ")"
@@ -94,8 +125,10 @@ object SuperRes {
         // Calibrate at the size the real work runs at. The old 96 was cheaper to measure and
         // then every estimate was low by (128/96)^2 = 1.78x, so a 30 s budget ran for 53 s.
         val cal = minOf(TILE, src.width, src.height)
-        var calMs = 0L
-        for (round in 0 until 2) {
+        var calMs = probeMs
+        // One tile measured once per model on this phone is enough. Re-measuring on every photo
+        // cost two tiles of the budget, which on his hardware is most of the photo.
+        for (round in 0 until (if (calMs > 0L) 0 else 2)) {
             var crop: Bitmap? = null
             var tileOut: Bitmap? = null
             try {
@@ -116,6 +149,10 @@ object SuperRes {
                 if (tileOut != null) try { tileOut.recycle() } catch (e: Throwable) {}
             }
         }
+        if (calMs <= 0L) {
+            lastReason = "المحرك مش قادر يقيس النموذج"
+            return null
+        }
         onProgress(5, "النموذج: " + calMs + " مللي لكل بلاطة")
 
         val maxTiles = ((budgetMs * 0.8) / calMs.toDouble()).toInt()
@@ -126,8 +163,17 @@ object SuperRes {
         val maxPixels = maxTiles.toLong() * TILE * TILE
         val srcPixels = src.width.toLong() * src.height
         val scale = sqrt(minOf(1.0, maxPixels.toDouble() / srcPixels.toDouble()))
-        val pw = (src.width * scale).toInt().coerceAtLeast(48)
-        val ph = (src.height * scale).toInt().coerceAtLeast(48)
+        var pw = (src.width * scale).toInt().coerceAtLeast(48)
+        var ph = (src.height * scale).toInt().coerceAtLeast(48)
+        // The output is the network's own frame now, so a 4x network on a 2 MP working frame
+        // would ask for 32 MP of bitmap. Cap what the result may occupy and shrink the working
+        // frame to fit, instead of finding out at allocation time.
+        val outPix = pw.toLong() * ph * model.scale * model.scale
+        if (outPix > MAX_OUT) {
+            val f = sqrt(MAX_OUT.toDouble() / outPix)
+            pw = (pw * f).toInt().coerceAtLeast(48)
+            ph = (ph * f).toInt().coerceAtLeast(48)
+        }
 
         val proxy: Bitmap
         val big: Bitmap
@@ -189,28 +235,36 @@ object SuperRes {
             return null
         }
 
-        onProgress(88, "النموذج: تركيب الصورة")
-        val full: Bitmap
-        try {
-            full = Bitmap.createScaledBitmap(big, src.width, src.height, true)
-        } catch (t: Throwable) {
+        onProgress(88, "النموذج: تجهيز النتيجة")
+        // The network's output is the result. Scaling it back down to the source size is what
+        // threw its detail away: the frame it can afford on this phone is small, so the detail
+        // it produces only exists at its own scale.
+        if (!plausible(src, big)) {
             try { big.recycle() } catch (e: Throwable) {}
-            lastReason = "مفيش ذاكرة كفاية للنموذج"
-            return null
-        }
-        try { big.recycle() } catch (e: Throwable) {}
-
-        if (!plausible(src, full)) {
-            try { full.recycle() } catch (e: Throwable) {}
             lastReason = "النموذج رجّع صورة مختلفة"
             return null
         }
-        return Out(full, System.currentTimeMillis() - t0, pw, ph, total, calMs)
+        return Out(big, System.currentTimeMillis() - t0, pw, ph, total, calMs,
+            pw == src.width && ph == src.height)
     }
 
     /** A model that returns a different photograph is a bug, not an enhancement. */
     private fun plausible(a: Bitmap, b: Bitmap): Boolean {
-        if (a.width != b.width || a.height != b.height) return false
+        if (b.width < a.width || b.height < a.height) return false
+        val same = b.width == a.width && b.height == a.height
+        val cmp = if (same) b else try {
+            Bitmap.createScaledBitmap(b, a.width, a.height, true)
+        } catch (t: Throwable) {
+            return false
+        }
+        try {
+            return sameLuma(a, cmp)
+        } finally {
+            if (cmp !== b) try { cmp.recycle() } catch (e: Throwable) {}
+        }
+    }
+
+    private fun sameLuma(a: Bitmap, b: Bitmap): Boolean {
         val n = 1500
         var la = 0.0
         var lb = 0.0

@@ -177,6 +177,9 @@ object Enhance {
         val details: List<String>
     )
 
+    /** How much of the network's high-frequency detail is added back. */
+    private const val DETAIL = 0.85f
+
     private fun pass(
         src: Bitmap,
         allowUpscale: Boolean,
@@ -290,31 +293,46 @@ object Enhance {
         onStage(80, "دمج الصورة")
         merge(pix, y, cb, cr, w, h)
 
-        // The bundled model works on pixels and takes no prompt. It comes back at the size of
-        // the original and is mixed in at a fixed strength; the luma is then re-derived so the
-        // improvement check and the guard judge the frame that is actually written, not the one
-        // from before the mix.
+        // The bundled network never gets to see a whole camera frame on this phone, so what
+        // arrives here is its result at the frame's own size, and only its high frequencies are
+        // used: the detail it found is added to the frame, the frame keeps its own colour and
+        // tone. The old fixed 35% blend averaged a smooth guide over the result, which measured
+        // softer than doing nothing at all, and that is what he saw.
         if (model != null && model.width == w && model.height == h) {
-            onStage(86, "دمج النموذج")
-            val mp = IntArray(n)
-            model.getPixels(mp, 0, w, 0, 0, w, h)
-            val k = 0.35f
-            for (i in 0 until n) {
-                val a = pix[i]
-                val b = mp[i]
-                val ar = (a shr 16) and 0xff
-                val ag = (a shr 8) and 0xff
-                val ab = a and 0xff
-                val br = (b shr 16) and 0xff
-                val bg = (b shr 8) and 0xff
-                val bb = b and 0xff
-                val rr = (ar + ((br - ar) * k)).toInt().coerceIn(0, 255)
-                val rg = (ag + ((bg - ag) * k)).toInt().coerceIn(0, 255)
-                val rb = (ab + ((bb - ab) * k)).toInt().coerceIn(0, 255)
-                pix[i] = (0xff shl 24) or (rr shl 16) or (rg shl 8) or rb
+            onStage(86, "دمج تفاصيل النموذج")
+            val dp = IntArray(n)
+            model.getPixels(dp, 0, w, 0, 0, w, h)
+            for (py in 0 until h) {
+                val row = py * w
+                for (px in 0 until w) {
+                    val i = row + px
+                    // 3x3 box blur of the guide, computed on the fly with clamped edges: no
+                    // second full-frame buffer, which matters at twelve megapixels
+                    var sr = 0
+                    var sg = 0
+                    var sb = 0
+                    for (dy in -1..1) {
+                        val yy = (py + dy).coerceIn(0, h - 1) * w
+                        for (dx in -1..1) {
+                            val c = dp[yy + (px + dx).coerceIn(0, w - 1)]
+                            sr += (c shr 16) and 0xff
+                            sg += (c shr 8) and 0xff
+                            sb += c and 0xff
+                        }
+                    }
+                    val c = dp[i]
+                    val dr = ((c shr 16) and 0xff) - sr / 9
+                    val dg = ((c shr 8) and 0xff) - sg / 9
+                    val db = (c and 0xff) - sb / 9
+                    val a = pix[i]
+                    val rr = (((a shr 16) and 0xff) + dr * DETAIL).toInt().coerceIn(0, 255)
+                    val rg = (((a shr 8) and 0xff) + dg * DETAIL).toInt().coerceIn(0, 255)
+                    val rb = ((a and 0xff) + db * DETAIL).toInt().coerceIn(0, 255)
+                    pix[i] = (0xff shl 24) or (rr shl 16) or (rg shl 8) or rb
+                }
             }
             split(pix, y, cb, cr, w, h)
-            det.add("النموذج: دمج " + Math.round(k * 100) + "%")
+            det.add("تفاصيل النموذج: +" + Math.round(DETAIL * 100) + "%")
         }
 
         var outW = w

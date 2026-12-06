@@ -78,6 +78,14 @@ object Settings {
         c.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit().putString("modelId", id).apply()
     }
 
+    /** One measured tile of one model on this phone, or -1 if that model has never run here. */
+    fun probeMs(c: Context, id: String): Long =
+        c.getSharedPreferences(FILE, Context.MODE_PRIVATE).getLong("probe_" + id, -1L)
+
+    fun saveProbeMs(c: Context, id: String, ms: Long) {
+        c.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit().putLong("probe_" + id, ms).apply()
+    }
+
     /** The last measured time the network took on this phone, or -1 if it has never run here. */
     fun modelMs(c: Context): Long =
         c.getSharedPreferences(FILE, Context.MODE_PRIVATE).getLong("modelMs", -1L)
