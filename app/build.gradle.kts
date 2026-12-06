@@ -15,18 +15,17 @@ android {
         targetSdk = 34
         versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 1
         versionName = "1." + (System.getenv("VERSION_CODE")?.toIntOrNull() ?: 1)
-        // The native model loader is not built in this release: the model lost its
-        // measurement against the classical path, so it is not in the app. src/main/cpp and
-        // models/ stay in the repo; restoring the two blocks below turns it back on.
-        // ndk { abiFilters += listOf("arm64-v8a") }
+        // The native model loader is built again: the Real-ESRGAN switch is back, off by
+        // default, and it needs the ncnn JNI bridge for the 33 MB network.
+        ndk { abiFilters += listOf("arm64-v8a") }
     }
 
-    // externalNativeBuild {
-    //     cmake {
-    //         path = file("src/main/cpp/CMakeLists.txt")
-    //         version = "3.22.1"
-    //     }
-    // }
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
 
     androidResources {
         // the model is read straight out of the APK by the native loader; compressing it

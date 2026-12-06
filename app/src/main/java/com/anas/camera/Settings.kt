@@ -27,7 +27,9 @@ object Settings {
         val model: String,
         val key: String,
         val fallback: String = "",
-        val appVersion: String = "v23"
+        val appVersion: String = "v23",
+        /** The big restoration network. Off until he turns it on: it is minutes, not seconds. */
+        val modelOn: Boolean = false
     ) {
         fun usable(): Boolean = baseUrl.isNotBlank() && model.isNotBlank() && key.isNotBlank()
 
@@ -43,17 +45,26 @@ object Settings {
             p.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL,
             p.getString("key", "") ?: "",
             p.getString("fallback", DEFAULT_FALLBACK) ?: DEFAULT_FALLBACK,
-            p.getString("appVersion", "v23") ?: "v23"
+            p.getString("appVersion", "v23") ?: "v23",
+            p.getBoolean("modelOn", false)
         )
     }
 
-    fun save(c: Context, cfg: Config) {
-        c.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
+    fun save(c: Context, cfg: Config) {        c.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
             .putString("baseUrl", cfg.baseUrl.trim())
             .putString("model", cfg.model.trim())
             .putString("key", cfg.key.trim())
             .putString("fallback", cfg.fallback.trim())
             .putString("appVersion", cfg.appVersion.trim())
+            .putBoolean("modelOn", cfg.modelOn)
             .apply()
+    }
+
+    /** The last measured time the network took on this phone, or -1 if it has never run here. */
+    fun modelMs(c: Context): Long =
+        c.getSharedPreferences(FILE, Context.MODE_PRIVATE).getLong("modelMs", -1L)
+
+    fun saveModelMs(c: Context, ms: Long) {
+        c.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit().putLong("modelMs", ms).apply()
     }
 }

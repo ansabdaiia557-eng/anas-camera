@@ -15,7 +15,8 @@ class Plan(
     val gainCap: Float,
     val skipCast: Boolean,
     val sharpenMul: Float,
-    val note: String
+    val note: String,
+    val scene: String = Scene.GENERAL
 ) {
     companion object {
         /** No analyst: the caps the local path already uses. */
@@ -93,8 +94,19 @@ object Planner {
         }
 
         val elements = if (kept.isEmpty()) "" else " · " + kept.joinToString("+")
-        val note = "المحلل: " + a.lighting + " · " + policy + elements
-        return Plan(policy, cap, policy == "dark", sharpen, note)
+
+        // The scene decides which rules apply on top of the lighting class. Two rules so far,
+        // both narrow enough to prove: a page always gets its colour cast corrected whatever
+        // the light, and an outdoor frame keeps its sharpening under the sky-gradient ceiling.
+        val scene = Scene.classify(a)
+        var cast = policy == "dark"
+        when (scene.type) {
+            Scene.DOCUMENT -> cast = false
+            Scene.OUTDOOR -> sharpen = minOf(sharpen, 0.95f)
+        }
+
+        val note = "المحلل: " + a.lighting + " · " + policy + " · " + scene.type + elements
+        return Plan(policy, cap, cast, sharpen, note, scene.type)
     }
 
     fun describe(raw: JSONObject): String = raw.optString("lighting", "?")

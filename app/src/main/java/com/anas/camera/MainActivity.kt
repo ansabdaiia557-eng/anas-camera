@@ -26,6 +26,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -74,7 +75,6 @@ class MainActivity : ComponentActivity() {
     // result down. The code and the weights stay in the repo (models/) so the measurement is
     // repeatable and the decision is one line away, but nothing that makes his photos worse
     // goes on his phone. See docs/regression.md.
-    private val modelEnabled = false
     private var busy = false
 
     private var lastBefore: Bitmap? = null
@@ -501,13 +501,15 @@ class MainActivity : ComponentActivity() {
         // failure here is a line on the card, not a dead photo: the classical path still runs.
         var modelBmp: Bitmap? = null
         var modelNote = ""
-        if (modelEnabled) try {
+        if (cfg.modelOn) try {
             val out = SuperRes.run(assets, src, 30000L) { pct, label -> ui.post { showProgress(pct, label) } }
             if (out != null) {
                 modelBmp = out.bmp
                 val secs = Math.round(out.ms / 100.0) / 10.0
                 val mp = Math.round(out.proxyW.toLong() * out.proxyH / 1000.0) / 1000.0
                 modelNote = "النموذج: " + secs + " ث · " + mp + " ميجابكسل · " + out.tiles + " بلاطة"
+                // The only honest source for this number is his own phone: record what it took
+                Settings.saveModelMs(this, out.ms)
             } else {
                 modelNote = "النموذج اتخطى: " + SuperRes.lastReason
             }
@@ -637,6 +639,19 @@ class MainActivity : ComponentActivity() {
         fallback.setText(cfg.fallback)
         box.addView(TextView(this).apply { text = "الموديل البديل" })
         box.addView(fallback)
+        // The big network. Off by default, and the time shown is the one this phone measured,
+        // never an estimate: before the first run it says so.
+        val modelSwitch = Switch(this)
+        modelSwitch.isChecked = cfg.modelOn
+        modelSwitch.text = "تكبير قوي بالذكاء الاصطناعي (Real-ESRGAN)"
+        box.addView(modelSwitch)
+        val lastMs = Settings.modelMs(this)
+        box.addView(TextView(this).apply {
+            textSize = 12f
+            text = if (lastMs > 0)
+                "آخر قياس على جهازك: " + (Math.round(lastMs / 100.0) / 10.0) + " ثانية"
+            else "الوقت: لسه ما اتقاسش على جهازك. أول صورة تشتغل بيها هيقيسها ويكتبها هنا."
+        })
         box.addView(TextView(this).apply {
             text = "لو سيبتها فاضية، التطبيق شغال محلياً زي ما هو. المفتاح بيتحفظ على الجهاز بس."
             textSize = 12f
@@ -676,7 +691,8 @@ class MainActivity : ComponentActivity() {
                         model.text.toString(),
                         key.text.toString(),
                         fallback.text.toString(),
-                        "v23"
+                        "v23",
+                        modelSwitch.isChecked
                     )
                 )
                 toast(if (Settings.load(this).usable()) "المحلل متظبط" else "اتحفظ: المحلل مقفول")
