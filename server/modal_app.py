@@ -21,7 +21,7 @@ MODELS = {
 }
 
 
-@app.cls(gpu="T4", timeout=300, container_idle_timeout=120, volumes={"/w": weights})
+@app.cls(gpu="T4", timeout=300, scaledown_window=120, volumes={"/w": weights})
 class Upscaler:
     @modal.enter()
     def load(self):
