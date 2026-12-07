@@ -48,7 +48,12 @@ android {
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("fixed")
+            signingConfig = if (file("../anas-camera.keystore").exists()) {
+                signingConfigs.getByName("fixed")
+            } else {
+                // Local/test fallback only. Production releases should use the private key.
+                signingConfigs.getByName("debug")
+            }
             isMinifyEnabled = false
         }
     }

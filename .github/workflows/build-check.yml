@@ -1,0 +1,47 @@
+name: Build check (no release)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Fetch ncnn
+        run: |
+          set -e
+          curl -sSL -o /tmp/ncnn.zip https://github.com/Tencent/ncnn/releases/download/20261020/ncnn-20261020-android-vulkan-shared.zip
+          unzip -q /tmp/ncnn.zip -d /tmp/ncnn
+          mkdir -p app/src/main/cpp/ncnn
+          cp -r /tmp/ncnn/ncnn-20261020-android-vulkan-shared/arm64-v8a/. app/src/main/cpp/ncnn/
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          cp app/src/main/cpp/ncnn/lib/*.so app/src/main/jniLibs/arm64-v8a/
+      - name: Build
+        env:
+          VERSION_CODE: 900
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
+      - name: Sign like production
+        run: |
+          set -e
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          cp app/build/outputs/apk/release/app-release.apk Check.apk
+          "$BT/zipalign" -p -f 4 Check.apk Check.aligned.apk
+          "$BT/apksigner" sign --ks anas-camera.keystore --ks-pass pass:deviceagent \
+            --key-pass pass:deviceagent --ks-key-alias deviceagent \
+            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+            --out Check.signed.apk Check.aligned.apk
+          mv Check.signed.apk Check.apk
+          "$BT/apksigner" verify --print-certs Check.apk | head -5
+          sha256sum Check.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CheckApk
+          path: Check.apk

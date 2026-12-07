@@ -16,6 +16,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.util.Size
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.text.InputType
@@ -36,12 +37,14 @@ import androidx.activity.ComponentActivity
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * One screen: the viewfinder, a shutter, and whatever the phone just made of the shot.
@@ -64,9 +67,19 @@ class MainActivity : ComponentActivity() {
     private lateinit var progressLayer: FrameLayout
     private lateinit var progressText: TextView
     private lateinit var progressBar: ProgressBar
+    private lateinit var liveAiOverlay: ImageView
+    private lateinit var liveAiStatus: TextView
+    private lateinit var liveAiBtn: TextView
 
     private var provider: ProcessCameraProvider? = null
     private var capture: ImageCapture? = null
+    private var analysis: ImageAnalysis? = null
+    private val liveExecutor = Executors.newSingleThreadExecutor()
+    private val liveBusy = AtomicBoolean(false)
+    @Volatile private var liveAiEnabled = false
+    @Volatile private var liveLastFrameAt = 0L
+    @Volatile private var liveModelReady = false
+    private var liveModel: SuperRes.Model? = null
     private var camera: Camera? = null
     private var zoom = 1f
     private var lens = CameraSelector.LENS_FACING_BACK
@@ -115,6 +128,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         try { provider?.unbindAll() } catch (e: Throwable) {}
         work.shutdown()
+        liveExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -141,7 +155,7 @@ class MainActivity : ComponentActivity() {
         zoomPill.setPadding(dp(10), dp(5), dp(10), dp(5))
         zoomPill.text = "×1"
         zoomPill.visibility = View.VISIBLE
-        // The visible control: a tap steps 1x -> 2x -> 4x -> 1x. The pinch and the double tap
+        // The visible control steps through 1x, 2x, 4x, 6x, 8x and 10x. The pinch and double tap
         // are shortcuts on top of it, so zoom still works if a gesture ever gets eaten.
         zoomPill.setOnClickListener { applyZoom(nextZoom()) }
         root.addView(
@@ -214,6 +228,33 @@ class MainActivity : ComponentActivity() {
         lpUp.marginStart = dp(8)
         top.addView(upscaleBtn, lpUp)
 
+        liveAiBtn = pill("AI مباشر")
+        liveAiBtn.alpha = 0.58f
+        liveAiBtn.setOnClickListener { toggleLiveAi() }
+        val lpLive = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
+        lpLive.marginStart = dp(8)
+        top.addView(liveAiBtn, lpLive)
+
+        liveAiOverlay = ImageView(this)
+        liveAiOverlay.scaleType = ImageView.ScaleType.FIT_CENTER
+        liveAiOverlay.background = rounded(0x55000000, dp(12), Color.WHITE)
+        liveAiOverlay.setPadding(dp(2), dp(2), dp(2), dp(2))
+        liveAiOverlay.visibility = View.GONE
+        root.addView(liveAiOverlay, FrameLayout.LayoutParams(dp(184), dp(184)).apply {
+            gravity = Gravity.CENTER
+        })
+        liveAiStatus = TextView(this)
+        liveAiStatus.text = "AI مباشر غير مفعّل"
+        liveAiStatus.setTextColor(Color.WHITE)
+        liveAiStatus.textSize = 11f
+        liveAiStatus.setPadding(dp(8), dp(4), dp(8), dp(4))
+        liveAiStatus.background = rounded(0x99000000.toInt(), dp(8), 0)
+        liveAiStatus.visibility = View.GONE
+        root.addView(liveAiStatus, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            gravity = Gravity.CENTER_HORIZONTAL or Gravity.CENTER_VERTICAL
+            topMargin = dp(112)
+        })
+
         root.addView(
             top,
             FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { gravity = Gravity.TOP }
@@ -269,34 +310,38 @@ class MainActivity : ComponentActivity() {
         setContentView(root)
     }
 
-    /** The camera's own ceiling, and never past 10x. */
-    private fun maxZoom(): Float =
-        (camera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 8f).coerceIn(1f, 10f)
+    /** User-facing zoom ceiling. The extra zoom beyond the camera API is done by cropping
+     * the PreviewView itself, so this control can reach 10x even when the lens reports less. */
+    private fun maxZoom(): Float = 10f
 
-    /** 1x -> 2x -> 4x -> 1x, clamped to what this camera allows. */
+    private fun hardwareZoomCeiling(): Float =
+        (camera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 1f).coerceAtLeast(1f)
+
+    /** Tap steps through useful values and always includes the full software 10x endpoint. */
     private fun nextZoom(): Float {
-        val ceiling = maxZoom()
-        return when {
-            zoom < 1.5f -> minOf(2f, ceiling)
-            zoom < 3f -> minOf(4f, ceiling)
-            else -> 1f
-        }
+        val stops = floatArrayOf(1f, 2f, 4f, 6f, 8f, 10f)
+        return stops.firstOrNull { it > zoom + 0.15f } ?: 1f
     }
 
     private fun applyZoom(z: Float) {
         val cam = camera
-        // He asked for continuous zoom up to 10x. The camera's own ceiling is the hard limit;
-        // the ratio is printed with one decimal so the pinch is visible while it happens.
-        val cap = maxZoom()
-        zoom = z.coerceIn(1f, cap)
+        zoom = z.coerceIn(1f, maxZoom())
+        val hardware = minOf(zoom, hardwareZoomCeiling())
         if (cam != null) {
-            try {
-                cam.cameraControl.setZoomRatio(zoom)
-            } catch (e: Throwable) {
-            }
+            try { cam.cameraControl.setZoomRatio(hardware) } catch (_: Throwable) {}
+        }
+        // CameraX stops at the lens/device limit. Scale the preview surface for the remainder;
+        // its parent clips the enlarged view, creating a centred software crop up to 10x.
+        val softwareExtra = (zoom / hardware.coerceAtLeast(1f)).coerceAtLeast(1f)
+        if (this::previewView.isInitialized) {
+            previewView.pivotX = previewView.width / 2f
+            previewView.pivotY = previewView.height / 2f
+            previewView.scaleX = softwareExtra
+            previewView.scaleY = softwareExtra
         }
         if (this::zoomPill.isInitialized) {
-            zoomPill.text = "×" + (Math.round(zoom * 10) / 10f)
+            zoomPill.text = "×" + (Math.round(zoom * 10) / 10f) +
+                if (softwareExtra > 1.01f) " · رقمي" else ""
         }
     }
 
@@ -409,13 +454,143 @@ class MainActivity : ComponentActivity() {
         ic.flashMode = if (flash) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF
         capture = ic
 
+        // A deliberately small analysis stream: only the centre crop is sent to the AI model.
+        // KEEP_ONLY_LATEST prevents a slow model from building a queue and stalling Preview.
+        val ia = ImageAnalysis.Builder()
+            .setTargetResolution(Size(320, 240))
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .build()
+        ia.setAnalyzer(liveExecutor) { frame -> analyzeLiveFrame(frame) }
+        analysis = ia
+
         try {
             p.unbindAll()
-            camera = p.bindToLifecycle(this, selector, preview, ic)
+            camera = p.bindToLifecycle(this, selector, preview, ic, ia)
             zoom = 1f
+            previewView.scaleX = 1f
+            previewView.scaleY = 1f
             camera?.cameraControl?.setZoomRatio(1f)
         } catch (e: Throwable) {
-            toast("الكاميرا مش متاحة")
+            // Some devices cannot bind three use cases together at the requested analysis size.
+            // Keep the camera usable and fall back to the original Preview + ImageCapture pair.
+            try { ia.clearAnalyzer() } catch (_: Throwable) {}
+            analysis = null
+            try {
+                p.unbindAll()
+                camera = p.bindToLifecycle(this, selector, preview, ic)
+                toast("المعاينة شغالة؛ تحليل AI غير مدعوم مع وضع الكاميرا الحالي")
+            } catch (_: Throwable) {
+                toast("الكاميرا مش متاحة")
+            }
+        }
+    }
+
+    /** Enables only when the actual 2x model weights are bundled in assets/models. */
+    private fun toggleLiveAi() {
+        if (liveAiEnabled) {
+            liveAiEnabled = false
+            val shown = (liveAiOverlay.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap
+            liveAiOverlay.setImageDrawable(null)
+            if (shown != null && !shown.isRecycled) shown.recycle()
+            liveAiOverlay.visibility = View.GONE
+            liveAiStatus.visibility = View.GONE
+            liveAiBtn.alpha = 0.58f
+            liveAiBtn.text = "AI مباشر"
+            return
+        }
+        val model = SuperRes.available(assets).firstOrNull { it.id == "realesrgan-x4plus" }
+        if (model == null) {
+            toast("ملفات نموذج Real-ESRGAN غير موجودة داخل التطبيق")
+            liveAiStatus.text = "النموذج غير موجود · أضف realesrgan-x4plus.param و realesrgan-x4plus.bin"
+            liveAiStatus.visibility = View.VISIBLE
+            return
+        }
+        liveModel = model
+        liveModelReady = false
+        liveAiEnabled = true
+        liveAiBtn.alpha = 1f
+        liveAiBtn.text = "إيقاف AI"
+        liveAiStatus.text = "تحميل نموذج AI…"
+        liveAiStatus.visibility = View.VISIBLE
+        liveAiOverlay.visibility = View.VISIBLE
+    }
+
+    /** Runs 2x inference on a small centre patch, not the whole camera frame. */
+    private fun analyzeLiveFrame(frame: ImageProxy) {
+        try {
+            if (!liveAiEnabled || !liveBusy.compareAndSet(false, true)) return
+            val now = System.currentTimeMillis()
+            if (now - liveLastFrameAt < 1200L) {
+                liveBusy.set(false)
+                return
+            }
+            liveLastFrameAt = now
+            val model = liveModel ?: run { liveBusy.set(false); return }
+            var bitmap = frame.toBitmap()
+            val rotation = frame.imageInfo.rotationDegrees
+            if (rotation != 0) {
+                val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+                val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+                if (rotated !== bitmap) bitmap.recycle()
+                bitmap = rotated
+            }
+            // Keep the inference crop deliberately small for Snapdragon 720G. The model
+            // enhances only the centre preview region; it does not process a full 12MP frame.
+            val side = minOf(96, bitmap.width, bitmap.height)
+            if (side < 64) { bitmap.recycle(); liveBusy.set(false); return }
+            val left = (bitmap.width - side) / 2
+            val top = (bitmap.height - side) / 2
+            val crop = Bitmap.createBitmap(bitmap, left, top, side, side)
+            bitmap.recycle()
+            val outSide = side * model.scale
+            val output = Bitmap.createBitmap(outSide, outSide, Bitmap.Config.ARGB_8888)
+            if (!liveModelReady) {
+                liveModelReady = SrEngine.ensure(assets, model)
+                if (!liveModelReady) {
+                    crop.recycle(); output.recycle()
+                    ui.post {
+                        liveAiStatus.text = "تعذر تحميل نموذج AI: " + SrEngine.reason()
+                        liveAiStatus.visibility = View.VISIBLE
+                    }
+                    liveAiEnabled = false
+                    ui.post {
+                        liveAiBtn.alpha = 0.58f
+                        liveAiBtn.text = "AI مباشر"
+                        liveAiOverlay.visibility = View.GONE
+                    }
+                    return
+                }
+            }
+            val inferenceStarted = System.currentTimeMillis()
+            val ok = SrEngine.nativeTile(crop, output)
+            val inferenceMs = System.currentTimeMillis() - inferenceStarted
+            val engine = if (SrEngine.gpu()) "GPU" else "CPU"
+            crop.recycle()
+            if (ok && liveAiEnabled) {
+                ui.post {
+                    if (liveAiEnabled && !isFinishing) {
+                        val old = liveAiOverlay.drawable
+                        liveAiOverlay.setImageBitmap(output)
+                        liveAiStatus.text = "Real-ESRGAN 4x · ${inferenceMs}ms · $engine"
+                        liveAiStatus.visibility = View.VISIBLE
+                        // The ImageView owns the displayed bitmap; the previous one can now go.
+                        if (old is android.graphics.drawable.BitmapDrawable) {
+                            val oldBitmap = old.bitmap
+                            if (oldBitmap !== output && !oldBitmap.isRecycled) oldBitmap.recycle()
+                        }
+                    } else if (!output.isRecycled) output.recycle()
+                }
+            } else {
+                output.recycle()
+                if (liveAiEnabled) ui.post {
+                    liveAiStatus.text = "اختبار الاستدلال فشل · راجع توافق النموذج والمحرك"
+                }
+            }
+        } catch (t: Throwable) {
+            ui.post { liveAiStatus.text = "تعذر تحليل إطار المعاينة" }
+        } finally {
+            try { frame.close() } catch (_: Throwable) {}
+            liveBusy.set(false)
         }
     }
 
