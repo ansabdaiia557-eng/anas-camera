@@ -31,7 +31,11 @@ object Settings {
         /** The bundled networks. On from the first photo: they are in the APK to be used. */
         val modelOn: Boolean = true,
         /** "auto" picks from the scene; anything else is a model id from SuperRes.MODELS. */
-        val modelId: String = "auto"
+        val modelId: String = "auto",
+        /** Preview-only 10x. Off means the viewfinder stops at the camera's own ceiling. */
+        val zoom10x: Boolean = false,
+        /** The live AI window and the third camera stream it needs. Off unless he asks for it. */
+        val liveAi: Boolean = false
     ) {
         fun usable(): Boolean = baseUrl.isNotBlank() && model.isNotBlank() && key.isNotBlank()
 
@@ -59,7 +63,9 @@ object Settings {
             p.getString("fallback", DEFAULT_FALLBACK) ?: DEFAULT_FALLBACK,
             p.getString("appVersion", "v23") ?: "v23",
             p.getBoolean("modelOn", true),
-            p.getString("modelId", "auto") ?: "auto"
+            p.getString("modelId", "auto") ?: "auto",
+            p.getBoolean("zoom10x", false),
+            p.getBoolean("liveAi", false)
         )
     }
 
@@ -71,6 +77,8 @@ object Settings {
             .putString("appVersion", cfg.appVersion.trim())
             .putBoolean("modelOn", cfg.modelOn)
             .putString("modelId", cfg.modelId)
+            .putBoolean("zoom10x", cfg.zoom10x)
+            .putBoolean("liveAi", cfg.liveAi)
             .apply()
     }
 
